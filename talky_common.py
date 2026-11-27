@@ -107,3 +107,60 @@ def draw_hand(frame, pts):
         cv2.line(frame, xy[a], xy[b], (255, 255, 255), 2)
     for x, y in xy:
         cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
+
+
+def normalize_two_hands(tangan_list):
+    """
+    Normalisasi untuk deteksi hingga dua tangan (khusus Kata Sapaan SIBI).
+    tangan_list: list of (pts, handedness) dari detect_all().
+    Return: array 1D berisi 126 float32:
+      - Slot 1 (0..62)  : Tangan Kanan (Right Hand) ternormalisasi
+      - Slot 2 (63..125): Tangan Kiri (Left Hand) ternormalisasi
+    Jika gerakan hanya memakai 1 tangan, slot tangan kedua diisi 0.0 (zero-padding).
+    Jika tidak ada tangan sama sekali: return None.
+    """
+    if not tangan_list:
+        return None
+
+    slot_right = None
+    slot_left = None
+
+    if len(tangan_list) == 1:
+        pts, handed = tangan_list[0]
+        norm = normalize(pts)
+        if norm is None:
+            return None
+        # Konvensi frame bercermin (webcam / kamera depan / video di-flip):
+        # MediaPipe melabeli tangan kanan pengguna sebagai "Left" -> Slot 1 (0..62)
+        # MediaPipe melabeli tangan kiri pengguna sebagai "Right" -> Slot 2 (63..125)
+        if handed == "Right":
+            slot_left = norm
+            slot_right = np.zeros(63, dtype=np.float32)
+        else:
+            slot_right = norm
+            slot_left = np.zeros(63, dtype=np.float32)
+    else:
+        # Dua tangan atau lebih terdeteksi
+        t1, t2 = tangan_list[0], tangan_list[1]
+        pts1, h1 = t1
+        pts2, h2 = t2
+
+        if h1 == "Left" and h2 == "Right":
+            pts_r, pts_l = pts1, pts2
+        elif h1 == "Right" and h2 == "Left":
+            pts_r, pts_l = pts2, pts1
+        else:
+            # Jika label handedness sama/ragu, pisahkan berdasarkan koordinat horizontal x pergelangan tangan
+            # Pada tampilan kamera cermin (mirrored): tangan kanan pengguna berada di sisi kanan layar (x lebih besar)
+            if pts1[0, 0] >= pts2[0, 0]:
+                pts_r, pts_l = pts1, pts2
+            else:
+                pts_r, pts_l = pts2, pts1
+
+        norm_r = normalize(pts_r)
+        norm_l = normalize(pts_l)
+
+        slot_right = norm_r if norm_r is not None else np.zeros(63, dtype=np.float32)
+        slot_left = norm_l if norm_l is not None else np.zeros(63, dtype=np.float32)
+
+    return np.concatenate([slot_right, slot_left]).astype(np.float32)

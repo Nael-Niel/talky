@@ -1,0 +1,144 @@
+================================================================================
+                    TALKY - DAFTAR PERINTAH EKSEKUSI PROYEK
+          (Penerjemah Bahasa Isyarat SIBI Berbasis MediaPipe & Deep Learning)
+================================================================================
+
+PETUNJUK UMUM:
+1. Buka terminal PowerShell di folder root proyek (D:\PROJEK GIT\talky-ml).
+2. Pastikan virtual environment aktif. Jika belum aktif, jalankan:
+   .\venv\Scripts\Activate.ps1
+   (Tanda venv aktif: muncul tulisan "(venv)" di sebelah kiri terminal).
+3. Anda bisa menggunakan 'venv\Scripts\python' secara langsung pada setiap perintah di bawah.
+
+
+================================================================================
+1. MODUL ABJAD SIBI (HURUF STATIS A-Y & DINAMIS J/Z)
+================================================================================
+
+[1] PEREKAMAN DATASET HURUF STATIS WEBCAM (A-Y)
+    Perintah:
+    venv\Scripts\python abjad/01_collect_data.py
+    Fungsi  : Merekam 21 landmark tangan ternormalisasi ke 'data/dataset.csv'.
+    Kontrol : Tekan tombol huruf A-Z untuk pilih huruf, SPASI untuk mulai rekam,
+              ESC untuk simpan & keluar. (Huruf J dan Z otomatis dilewati).
+
+[2] TRAINING & TUNING MODEL MLP ABJAD
+    Perintah:
+    Buka file 'abjad/02_train_mlp.ipynb' di VS Code / Jupyter, lalu klik "Run All".
+    Fungsi  : Melatih model Multi-Layer Perceptron (Dense 128 -> 64) dengan data 4 orang latih
+              + data Kaggle + augmentasi rotasi. Menghasilkan akurasi test 78% pada orang baru (Zidna).
+    Output  : 'model/talky_mlp.keras', 'model/labels.txt', dan riwayat eksperimen.
+
+[3] EKSPOR MODEL MLP KE TENSORFLOW LITE (.tflite)
+    Perintah:
+    venv\Scripts\python abjad/03_export_tflite.py
+    Fungsi  : Mengonversi 'model/talky_mlp.keras' ke format mobile 'model/talky_mlp.tflite'
+              (Ukuran ~72,5 KB, Float32, input [1, 63], output [1, 24]).
+              File TFLite ini yang diserahkan ke Sheva untuk Flutter.
+
+[4] UJI COBA REAL-TIME WEBCAM (MLP + HEURISTIK J/Z)
+    Perintah:
+    venv\Scripts\python abjad/04_test_realtime.py
+    Fungsi  : Menguji inferensi penerjemah abjad real-time melalui webcam laptop.
+              Dilengkapi stabilisasi anti-flicker, threshold >= 60%, dan penyusun kalimat.
+    Kontrol : ESC/Q (keluar), SPASI (spasi kalimat), BACKSPACE (hapus huruf), C (clear kalimat).
+
+[5] PENGUJIAN MANDIRI MODUL GERAK J DAN Z
+    Perintah:
+    venv\Scripts\python abjad/test_gerak_jz.py
+    Fungsi  : Menguji algoritma pelacak trajektori ujung jari khusus huruf J (kail)
+              dan Z (zig-zag) dengan garis lintasan visual kuning (tanpa butuh model training).
+
+
+================================================================================
+2. MODUL UCAPAN SEHARI-HARI DINAMIS (1D-CNN, 1 & 2 TANGAN)
+================================================================================
+
+[1] EKSTRAKSI OTOMATIS DARI VIDEO REKAMAN HP (.mp4)  --> REKAM MANDIRI
+    Langkah :
+    1. Rekam video gerakan kata di HP (durasi 1.5 - 2 detik, posisi tegak/portrait).
+    2. Pindahkan video ke subfolder 'video_raw/<NAMA_KATA>/'.
+    3. Jalankan perintah ekstraksi:
+       venv\Scripts\python kata/01b_extract_kata_video.py
+    Fungsi  : Otomatis meresampling gerakan (1 atau 2 tangan) menjadi 30 frame x 126
+              koordinat landmark dan menyimpannya ke 'data_kata/<LABEL>/'.
+
+[1B] EKSTRAKSI PARALEL DATASET WL-BISINDO (archive.zip)
+    Perintah:
+    venv\Scripts\python kata/01c_extract_wlbisindo_zip.py
+    Fungsi  : Mengekstrak 28 kata non-warna dari archive.zip (dengan mirror flip)
+              menjadi array 30x126 di 'data_kata/<LABEL>/'.
+
+[2] ALTERNATIF: PEREKAMAN KATA LANGSUNG LEWAT WEBCAM
+    Perintah:
+    venv\Scripts\python kata/01a_collect_kata_webcam.py
+    Fungsi  : Merekam gerakan 30 frame sekuens (hingga 2 tangan) di depan webcam laptop.
+    Kontrol : [1-4] pilih kata cepat, SPASI (countdown 2..1 lalu peragakan gerakan),
+              ESC (keluar).
+
+[3] TRAINING MODEL 1D-CNN TEMPORAL UCAPAN SEHARI-HARI
+    Perintah:
+    venv\Scripts\python kata/02_train_1dcnn_kata.py
+    Fungsi  : Melatih model Temporal Convolutional Network (Conv1D) dengan augmentasi
+              spasio-temporal untuk mengenali pola dinamika tangan selama 30 frame.
+    Output  : 'model/talky_kata_1dcnn.keras' dan 'model/labels_kata.txt'.
+
+[4] EKSPOR MODEL 1D-CNN KE TENSORFLOW LITE (.tflite)
+    Perintah:
+    venv\Scripts\python kata/03_export_kata_tflite.py
+    Fungsi  : Mengonversi model 1D-CNN ke 'model/talky_kata_1dcnn.tflite' (float32,
+              input [1, 30, 126], output [1, 29]) untuk aplikasi mobile Flutter.
+
+[5] UJI COBA REAL-TIME WEBCAM UCAPAN SEHARI-HARI (1D-CNN)
+    Perintah:
+    venv\Scripts\python kata/04_test_realtime_kata.py
+    Fungsi  : Menguji inferensi ucapan sehari-hari live via webcam (buffer FIFO 30 frame).
+
+
+================================================================================
+3. MODUL UTILITAS & DIAGNOSTIK DATASET
+================================================================================
+
+[1] CEK INTEGRITAS & STATISTIK DATASET CSV
+    Perintah:
+    venv\Scripts\python tools/check_data.py
+    Fungsi  : Memvalidasi 66 kolom, 0 NaN/Inf, rentang normalisasi, dan menghitung
+              jumlah sampel per huruf serta per orang di 'data/dataset.csv'.
+
+[2] DIAGNOSIS KETERPISAHAN DAN BENTUK TANGAN (KNN)
+    Perintah:
+    venv\Scripts\python tools/diagnose_data.py
+    Fungsi  : Menganalisis tingkat konsistensi kepalan vs bentangan jari serta menguji
+              skor keterpisahan antarkelas menggunakan K-Nearest Neighbors.
+
+[3] HAPUS HURUF TERTENTU JIKA SALAH REKAM
+    Perintah:
+    venv\Scripts\python tools/hapus_huruf.py <HURUF> [person_id]
+    Contoh  :
+    venv\Scripts\python tools/hapus_huruf.py E nathan
+    Fungsi  : Menghapus data huruf E milik nathan saja (otomatis membuat backup sebelum menghapus).
+
+[4] EKSTRAKSI GAMBAR LUAR KE FORMAT CSV
+    Perintah:
+    venv\Scripts\python tools/ekstrak_gambar.py --flip --folder data_luar/sibi_kaggle --out data/dataset_luar.csv
+
+
+================================================================================
+4. ALUR KERJA RINGKAS (WORKFLOW CHEAT SHEET)
+================================================================================
+
+A. Jika Ingin Memperbarui Model Abjad:
+   1. Rekam data baru         : venv\Scripts\python abjad/01_collect_data.py
+   2. Cek kualitas data        : venv\Scripts\python tools/check_data.py
+   3. Training model           : Buka 'abjad/02_train_mlp.ipynb' -> Run All
+   4. Ekspor ke mobile TFLite  : venv\Scripts\python abjad/03_export_tflite.py
+   5. Tes di webcam laptop     : venv\Scripts\python abjad/04_test_realtime.py
+
+B. Jika Ingin Menambah & Melatih Kata Sapaan:
+   1. Rekam video HP -> Simpan ke folder 'video_raw/<KATA>/'
+   2. Ekstrak jadi .npy       : venv\Scripts\python kata/01b_extract_kata_video.py
+   3. Training model 1D-CNN   : venv\Scripts\python kata/02_train_1dcnn_kata.py
+   4. Ekspor ke mobile TFLite : venv\Scripts\python kata/03_export_kata_tflite.py
+   5. Tes di webcam laptop    : venv\Scripts\python kata/04_test_realtime_kata.py
+
+================================================================================

@@ -1,23 +1,25 @@
-# 📘 TALKY: Real-Time SIBI Sign Language Recognition Engine
+# 📘 TALKY: Real-Time Sign Language Recognition Engine (Bahasa Isyarat ke Teks)
 > **Spesifikasi Arsitektur Sistem, Rekayasa Pipeline ML, dan Desain Mobile Deployment**
+> *Judul TA: Rancang Bangun Aplikasi Bahasa Isyarat ke Teks Menggunakan Algoritma 1D-CNN dan MLP*
 > *Author: Tim Pengembang TALKY (Nathaniel Andyno Gunawan & Sheva Padhista Putri Sanny)*
-> *Versi Dokumen: 2.1 (Pembaruan Modul Temporal 1D-CNN, Normalisasi Kanonikal & Deployment Flutter)*
+> *Versi Dokumen: 2.2 (Pembaruan Modul Temporal 1D-CNN 2 Tangan, Istilah Ucapan Sehari-hari & Penyesuaian Ruang Lingkup)*
 > *Status: Production-Ready Architectural Blueprint*
 
 ---
 
 ## 1. Pendahuluan & Batasan Masalah
 
-Proyek **TALKY** adalah sistem penerjemah Sistem Isyarat Bahasa Indonesia (SIBI) secara *real-time* berbasis perangkat bergerak (*mobile edge-computing*). Sistem dirancang agar dapat berjalan secara mandiri (*offline-first*) langsung di CPU smartphone tanpa memerlukan server eksternal, meminimalkan latensi, dan menjaga privasi pengguna.
+Proyek **TALKY** adalah sistem penerjemah Bahasa Isyarat ke teks secara *real-time* berbasis perangkat bergerak (*mobile edge-computing*). Sistem dirancang agar dapat berjalan secara mandiri (*offline-first*) langsung di CPU smartphone tanpa memerlukan server eksternal, meminimalkan latensi, dan menjaga privasi pengguna.
 
 ### 1.1 Batasan Masalah Penelitian
 
-1. **Modul Ejaan Alfabet (Fingerspelling - Fase 1 / Target Utama TA):**
-   * **24 Huruf Statis:** Huruf `A–I` dan `K–Y` diproses secara instan per *single-frame* citra menggunakan arsitektur **Multilayer Perceptron (MLP)**.
+1. **Modul Ejaan Alfabet (Fingerspelling - Fase 1):**
+   * **24 Huruf Statis:** Huruf `A–I` dan `K–Y` diproses secara instan per *single-frame* citra menggunakan arsitektur **Multilayer Perceptron (MLP)** dengan acuan abjad SIBI 1 tangan (vektor $1 \times 63$).
    * **2 Huruf Dinamis:** Huruf `J` dan `Z` diproses melalui analisis trajektori spasial (*rule-based movement tracking*) terhadap koordinat ujung jari telunjuk dan kelingking.
-2. **Modul Kata Sapaan Dasar (Dynamic Gestures - Fase 2 / Pengembangan Lanjutan):**
-   * Mengklasifikasikan frasa/kata sapaan dinamis berbasis waktu (seperti: *Halo, Terima Kasih, Sama-Sama, Apa Kabar, Maaf*).
-   * Memproses sekuens deret koordinat menggunakan arsitektur **1D-CNN (Temporal Convolution)** di atas koordinat MediaPipe, **bukan 2D-CNN berbasis citra piksel/video mentah**.
+2. **Modul Ucapan Sehari-hari (Dynamic Gestures - Fase 2):**
+   * Mengklasifikasikan ungkapan/ucapan komunikasi sehari-hari dinamis berbasis waktu (*Halo, Terima Kasih, Sama-Sama, Maaf*).
+   * Gerakan mencakup gestur yang lazim digunakan dalam percakapan sehari-hari (SIBI / BISINDO) baik 1 tangan maupun 2 tangan.
+   * Memproses sekuens deret koordinat 30 frame $\times$ 126 fitur menggunakan arsitektur **1D-CNN (Temporal Convolution)** di atas koordinat MediaPipe, **bukan 2D-CNN berbasis citra piksel/video mentah**.
 3. **Hardware Target:** Perangkat Android kelas menengah ke bawah (*mid-to-low end*) dengan batasan komputasi memori dan daya baterai, dibangun menggunakan kerangka kerja **Flutter (Dart)** dan `tflite_flutter`.
 
 ---
@@ -114,12 +116,24 @@ $$\mathbf{V} = [x_0, y_0, z_0, x_1, y_1, z_1, \dots, x_{20}, y_{20}, z_{20}]$$
   * Latensi inferensi $< 3\text{ ms}$ di smartphone Android.
   * Ukuran model `.tflite`: **206,82 KB** (sudah diekspor ke `model/talky_mlp.tflite`).
 
-### 4.2 Modul Huruf J & Z: Heuristic Movement Analyzer (`gerak_jz.py`)
-* **Tujuan**: Menghindari galat klasifikasi pada huruf J dan Z yang membutuhkan komponen gerak.
-* **Mekanisme**:
-  * Memonitor pergerakan landmark ujung jari dalam buffer 15–30 frame.
-  * **Huruf J**: Memvalidasi jari kelingking tegak, diikuti perubahan arah trajektori membentuk kurva lengkung ke bawah lalu naik ke atas ($\cap$-shaped loop).
-  * **Huruf Z**: Memvalidasi arah hadap telunjuk, diikuti trajektori zig-zag: horizontal kanan $\rightarrow$ diagonal kiri-bawah $\rightarrow$ horizontal kanan.
+### 4.2 Modul Huruf J & Z: Heuristic Trajectory Analyzer (`gerak_jz.py` & `jz_detector.dart`)
+* **Tujuan**: Menghindari galat klasifikasi pada huruf J dan Z yang membutuhkan komponen gerak, serta mempertahankan akurasi tinggi model MLP pada 24 huruf statis tanpa merusak fitur huruf I dan D.
+* **Mekanisme & Formulasi Matematis**:
+  1. **Validasi Pose Jari**:
+     * $d_{\text{tip}} > 1.1 \times d_{\text{pip}}$ relatif terhadap pergelangan tangan.
+     * Huruf J: Kelingking aktif (Landmark 20), telunjuk-tengah-manis mengepal.
+     * Huruf Z: Telunjuk aktif (Landmark 8), tengah-manis-kelingking mengepal.
+  2. **Buffer Spasio-Temporal**:
+     * Melacak posisi $(t, x, y)$ dalam jendela waktu $1,5\text{ detik}$, membersihkan buffer jika jeda deteksi $> 0,35\text{ detik}$.
+  3. **Interpolasi 4 Titik Ekuidistan & Penskalaan Ukuran Tangan**:
+     * Jarak Euclidean dinormalisasi dengan $hand\_size = \|P_0 - P_9\|$.
+     * Lintasan diinterpolasi merata menjadi 4 titik kontrol $P_0, P_1, P_2, P_3$ dan 3 vektor pergeseran segmen: $\Delta P_0, \Delta P_1, \Delta P_2$.
+  4. **Aturan Keputusan Heuristik**:
+     * **Huruf J**: Panjang lintasan $\ge 1.2 \times hand\_size$, pergeseran vertikal $(y_3 - y_0) > 0.5 \times hand\_size$, segmen awal ke bawah $\Delta y_0 > 0.3 \times hand\_size$, dan segmen akhir melengkung ke kiri/kait $\Delta x_2 < -0.3 \times hand\_size$.
+     * **Huruf Z**: Panjang lintasan $\ge 2.0 \times hand\_size$, dan memenuhi sekuens 3 segmen: $\Delta x_0 > 0.3 \times hand\_size$ (kanan), $\Delta x_1 < -0.3 \times hand\_size$ dan $\Delta y_1 > 0.15 \times hand\_size$ (diagonal kiri-bawah), serta $\Delta x_2 > 0.3 \times hand\_size$ (kanan).
+  5. **Anti-Spam Cooldown**:
+     * Interval jeda $1,5\text{ detik}$ setelah deteksi sukses.
+* **Integrasi Flutter**: Diimplementasikan murni di Dart (`jz_detector.dart`) dan digabungkan di kelas `SibiPipeline` sebelum memicu inferensi model TFLite MLP.
 
 ### 4.3 Modul Kata Sapaan: 1D-CNN (Temporal Convolutional Network - Fase 2)
 * **Tujuan**: Memahami pola gestur dinamis kata sapaan dalam rentang waktu.
