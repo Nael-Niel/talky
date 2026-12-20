@@ -64,28 +64,35 @@ class HandPainter extends CustomPainter {
 }
 
 class LiveHandPainter extends CustomPainter {
-  final List<Offset> titik;
+  final List<List<Offset>> tanganList;
   final Size videoSize;
   final bool cermin;
 
-  LiveHandPainter(this.titik, this.videoSize, this.cermin);
+  LiveHandPainter(this.tanganList, this.videoSize, this.cermin);
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (titik.length != 21) return;
+    if (tanganList.isEmpty) return;
     final vw = videoSize.width > 0 ? videoSize.width : size.width;
     final vh = videoSize.height > 0 ? videoSize.height : size.height;
     final skala = max(size.width / vw, size.height / vh);
     final dw = vw * skala, dh = vh * skala;
     final ox = (size.width - dw) / 2, oy = (size.height - dh) / 2;
-    Offset p(int i) {
-      final x = cermin ? 1 - titik[i].dx : titik[i].dx;
-      return Offset(ox + x * dw, oy + titik[i].dy * dh);
-    }
 
-    _gambar(canvas, p);
+    for (final titik in tanganList) {
+      if (titik.length != 21) continue;
+      Offset p(int i) {
+        final x = cermin ? 1 - titik[i].dx : titik[i].dx;
+        return Offset(ox + x * dw, oy + titik[i].dy * dh);
+      }
+
+      _gambar(canvas, p);
+    }
   }
 
   @override
-  bool shouldRepaint(covariant LiveHandPainter old) => true;
+  bool shouldRepaint(covariant LiveHandPainter old) =>
+      old.tanganList != tanganList ||
+      old.videoSize != videoSize ||
+      old.cermin != cermin;
 }

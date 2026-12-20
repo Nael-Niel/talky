@@ -15,7 +15,7 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const int _lamaMs = 2200; // lama splash sebelum pindah halaman
   static const String _versi = 'Versi 1.0'; // ubah manual bila versi berganti
 
@@ -25,6 +25,12 @@ class _SplashScreenState extends State<SplashScreen>
   );
   late final Animation<double> _muncul =
       CurvedAnimation(parent: _kontrol, curve: Curves.easeOut);
+
+  late final AnimationController _titikKontrol = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  )..repeat();
+
   Timer? _timer;
 
   @override
@@ -38,6 +44,7 @@ class _SplashScreenState extends State<SplashScreen>
   void dispose() {
     _timer?.cancel();
     _kontrol.dispose();
+    _titikKontrol.dispose();
     super.dispose();
   }
 
@@ -57,72 +64,149 @@ class _SplashScreenState extends State<SplashScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppColors.teal,
       body: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: _lanjut, // ketuk layar untuk melewati splash
-        child: SafeArea(
-          child: FadeTransition(
-            opacity: _muncul,
-            child: Column(
-              children: [
-                Expanded(
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 96,
-                          height: 96,
-                          decoration: const BoxDecoration(
-                            color: Colors.white,
-                            shape: BoxShape.circle,
-                          ),
-                          child: const Icon(
-                            Icons.back_hand_outlined,
-                            color: AppColors.teal,
-                            size: 52,
-                          ),
-                        ),
-                        const SizedBox(height: 22),
-                        const Text(
-                          'Talky',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 38,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -0.5,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 48),
-                          child: Text(
-                            'Terjemahkan abjad isyarat SIBI\nmenjadi teks',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.92),
-                              fontSize: 15,
-                              height: 1.4,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 28),
-                  child: Text(
-                    _versi,
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.85),
-                      fontSize: 12.5,
-                    ),
-                  ),
-                ),
+        child: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Color(0xFFEAF8F4),
+                Color(0xFFE5F4F8),
+                Color(0xFFDCEEF7),
               ],
             ),
+          ),
+          child: Stack(
+            children: [
+              // Lingkaran dekorasi halus kanan atas & kiri bawah
+              Positioned(
+                top: -85,
+                right: -75,
+                child: Container(
+                  width: 300,
+                  height: 300,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFFD1EFE6).withValues(alpha: 0.65),
+                  ),
+                ),
+              ),
+              Positioned(
+                bottom: -75,
+                left: -65,
+                child: Container(
+                  width: 265,
+                  height: 265,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFFC5E3F4).withValues(alpha: 0.72),
+                  ),
+                ),
+              ),
+              SafeArea(
+                child: FadeTransition(
+                  opacity: _muncul,
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Image.asset(
+                                'assets/logo.png',
+                                width: 152,
+                                height: 152,
+                                fit: BoxFit.contain,
+                                filterQuality: FilterQuality.high,
+                                errorBuilder: (_, __, ___) => const Icon(
+                                  Icons.back_hand_outlined,
+                                  color: AppColors.teal,
+                                  size: 68,
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              const Text(
+                                'TALKY',
+                                style: TextStyle(
+                                  color: Color(0xFF184D6E),
+                                  fontSize: 34,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 5.0,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Container(
+                                width: 52,
+                                height: 3,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF60B9B5),
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 40),
+                                child: Text(
+                                  'Terjemahkan abjad isyarat\nBISINDO\nmenjadi teks',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Color(0xFF5A747D),
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.55,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      AnimatedBuilder(
+                        animation: _titikKontrol,
+                        builder: (context, _) {
+                          final step = (_titikKontrol.value * 3).floor() % 3;
+                          return Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: List.generate(3, (i) {
+                              final aktif = i == step;
+                              return AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                margin:
+                                    const EdgeInsets.symmetric(horizontal: 4),
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: aktif
+                                      ? const Color(0xFF3DA7AD)
+                                      : const Color(0xFFAAD8DC),
+                                ),
+                              );
+                            }),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 18),
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 24),
+                        child: Text(
+                          _versi,
+                          style: TextStyle(
+                            color: Color(0xFF7B939B),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

@@ -14,6 +14,8 @@ extension type _TalkyHand._(JSObject _) implements JSObject {
   external JSPromise<JSAny?> start(JSString facing);
   external void stop();
   external JSString detect();
+  external JSString detectMulti();
+  external JSString detectMultiMeta();
   external JSString size();
   external JSObject get video;
 }
@@ -21,11 +23,12 @@ extension type _TalkyHand._(JSObject _) implements JSObject {
 const _viewType = 'talky-video';
 bool _terdaftar = false;
 
-class _WebHandSource implements HandSource {
+class _WebHandSource extends HandSource {
   Size _ukuran = Size.zero;
 
   @override
   Future<void> start({required bool depan}) async {
+    _ukuran = Size.zero;
     final t = _talkyHand;
     if (t == null) {
       throw StateError(
@@ -51,12 +54,14 @@ class _WebHandSource implements HandSource {
     if (_ukuran == Size.zero) {
       final t = _talkyHand;
       if (t != null) {
-        final bagian = t.size().toDart.split('x');
-        if (bagian.length == 2) {
-          final w = double.tryParse(bagian[0]) ?? 0;
-          final h = double.tryParse(bagian[1]) ?? 0;
-          if (w > 0 && h > 0) _ukuran = Size(w, h);
-        }
+        try {
+          final bagian = t.size().toDart.split('x');
+          if (bagian.length == 2) {
+            final w = double.tryParse(bagian[0]) ?? 0;
+            final h = double.tryParse(bagian[1]) ?? 0;
+            if (w > 0 && h > 0) _ukuran = Size(w, h);
+          }
+        } catch (_) {}
       }
     }
     return _ukuran;
@@ -69,9 +74,67 @@ class _WebHandSource implements HandSource {
   List<double>? detect() {
     final t = _talkyHand;
     if (t == null) return null;
-    final s = t.detect().toDart;
-    if (s.isEmpty) return null;
-    return (jsonDecode(s) as List).map((e) => (e as num).toDouble()).toList();
+    try {
+      final s = t.detect().toDart;
+      if (s.isEmpty) return null;
+      final decoded = jsonDecode(s);
+      if (decoded is List) {
+        return decoded.map((e) => (e as num).toDouble()).toList();
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  List<List<double>> detectMulti() {
+    final t = _talkyHand;
+    if (t == null) return const [];
+    try {
+      final s = t.detectMulti().toDart;
+      if (s.isEmpty) return const [];
+      final decoded = jsonDecode(s);
+      if (decoded is List) {
+        return decoded
+            .whereType<List>()
+            .map((hand) => hand.map((e) => (e as num).toDouble()).toList())
+            .toList();
+      }
+      return const [];
+    } catch (_) {
+      return super.detectMulti();
+    }
+  }
+
+  @override
+  List<HandSample> detectMultiWithHandedness() {
+    final t = _talkyHand;
+    if (t == null) return const [];
+    try {
+      final s = t.detectMultiMeta().toDart;
+      if (s.isEmpty) return const [];
+      final decoded = jsonDecode(s);
+      if (decoded is List) {
+        final out = <HandSample>[];
+        for (final item in decoded) {
+          if (item is Map) {
+            final l = item['l'];
+            final h = item['h'];
+            if (l is List) {
+              out.add(HandSample(
+                landmarks: l.map((e) => (e as num).toDouble()).toList(),
+                handedness: h is String ? h : null,
+              ));
+            }
+          }
+        }
+        return out;
+      }
+      return super.detectMultiWithHandedness();
+    } catch (_) {
+      return super.detectMultiWithHandedness();
+    }
   }
 }
 

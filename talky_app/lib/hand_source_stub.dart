@@ -1,11 +1,11 @@
 import 'package:flutter/widgets.dart';
 import 'hand_source.dart';
 
-class _StubHandSource implements HandSource {
+class _StubHandSource extends HandSource {
   @override
   Future<void> start({required bool depan}) async {
     throw UnsupportedError(
-        'Kamera di platform ini belum tersedia. Gunakan Chrome untuk sementara.');
+        'Kamera di platform ini belum tersedia. Gunakan Android atau Chrome.');
   }
 
   @override

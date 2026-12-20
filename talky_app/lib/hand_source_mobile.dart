@@ -1,0 +1,201 @@
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/widgets.dart';
+import 'package:hand_landmarker/hand_landmarker.dart';
+
+import 'hand_source.dart';
+import 'sibi_normalizer.dart';
+
+class _MobileHandSource extends HandSource {
+  CameraController? _controller;
+  HandLandmarkerPlugin? _plugin;
+  int _numHands = 2;
+  int _sensorOrientation = 0;
+  bool _isDetecting = false;
+  bool _streamActive = false;
+  int _lastDetectMs = 0;
+  List<List<double>> _latestHands = const [];
+  Size _videoSize = Size.zero;
+
+  static const int _minIntervalMs = 65;
+
+  @override
+  Future<void> setNumHands(int numHands) async {
+    final target = numHands.clamp(1, 2);
+    if (_numHands == target) return;
+    _numHands = target;
+    if (_plugin != null) {
+      _plugin!.dispose();
+      _plugin = _createPlugin(_numHands);
+    }
+  }
+
+  HandLandmarkerPlugin _createPlugin(int numHands) {
+    try {
+      return HandLandmarkerPlugin.create(
+        numHands: numHands,
+        minHandDetectionConfidence: 0.45,
+        delegate: HandLandmarkerDelegate.gpu,
+      );
+    } catch (_) {
+      return HandLandmarkerPlugin.create(
+        numHands: numHands,
+        minHandDetectionConfidence: 0.45,
+        delegate: HandLandmarkerDelegate.cpu,
+      );
+    }
+  }
+
+  @override
+  Future<void> start({required bool depan}) async {
+    if (!(Platform.isAndroid || Platform.isIOS)) {
+      throw UnsupportedError(
+          'Kamera native hanya tersedia di Android/iOS. Gunakan Chrome untuk desktop.');
+    }
+
+    await _stopCameraOnly();
+
+    final cameras = await availableCameras();
+    if (cameras.isEmpty) {
+      throw StateError('Tidak ada kamera yang terdeteksi di perangkat.');
+    }
+
+    final targetDirection =
+        depan ? CameraLensDirection.front : CameraLensDirection.back;
+    final camera = cameras.firstWhere(
+      (c) => c.lensDirection == targetDirection,
+      orElse: () => cameras.first,
+    );
+
+    final controller = CameraController(
+      camera,
+      ResolutionPreset.medium,
+      enableAudio: false,
+      imageFormatGroup: ImageFormatGroup.yuv420,
+    );
+
+    _plugin ??= _createPlugin(_numHands);
+
+    await controller.initialize();
+    _controller = controller;
+    _sensorOrientation = controller.description.sensorOrientation;
+
+    final ps = controller.value.previewSize;
+    if (ps != null && ps.width > 0 && ps.height > 0) {
+      final rotated = _sensorOrientation == 90 || _sensorOrientation == 270;
+      _videoSize = rotated ? Size(ps.height, ps.width) : Size(ps.width, ps.height);
+    }
+
+    await controller.startImageStream(_onCameraImage);
+    _streamActive = true;
+  }
+
+  void _onCameraImage(CameraImage image) {
+    final controller = _controller;
+    final plugin = _plugin;
+    if (_isDetecting || !_streamActive || controller == null || plugin == null) {
+      return;
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastDetectMs < _minIntervalMs) return;
+
+    _isDetecting = true;
+    _lastDetectMs = nowMs;
+
+    try {
+      final hands = plugin.detect(
+        image,
+        _sensorOrientation,
+      );
+      if (hands.isEmpty) {
+        _latestHands = const [];
+      } else {
+        final mapped = <List<double>>[];
+        for (final h in hands.take(2)) {
+          if (h.landmarks.length != 21) continue;
+          final flat = <double>[];
+          for (final lm in h.landmarks) {
+            // hand_landmarker mengembalikan koordinat di ruang sensor mentah (belum berotasi).
+            // Putar searah jarum jam sebesar sensorOrientation agar selaras dengan tampilan potret.
+            final rot = SibiNormalizer.rotateNormalizedPoint(
+              lm.x,
+              lm.y,
+              _sensorOrientation,
+            );
+            flat.add(rot.x);
+            flat.add(rot.y);
+            flat.add(lm.z);
+          }
+          mapped.add(flat);
+        }
+        _latestHands = mapped;
+      }
+    } catch (_) {
+      // Abaikan frame yang gagal didekode agar stream tidak berhenti
+    } finally {
+      _isDetecting = false;
+    }
+  }
+
+  Future<void> _stopCameraOnly() async {
+    _streamActive = false;
+    _isDetecting = false;
+    _latestHands = const [];
+    _videoSize = Size.zero;
+
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      try {
+        if (controller.value.isStreamingImages) {
+          await controller.stopImageStream();
+        }
+      } catch (_) {}
+      try {
+        await controller.dispose();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    await _stopCameraOnly();
+    _plugin?.dispose();
+    _plugin = null;
+  }
+
+  @override
+  Size get videoSize => _videoSize;
+
+  @override
+  Widget buildPreview() {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) {
+      return const SizedBox.shrink();
+    }
+    final ps = controller.value.previewSize;
+    final w = (ps != null && ps.height > 0) ? ps.height : 480.0;
+    final h = (ps != null && ps.width > 0) ? ps.width : 640.0;
+    return SizedBox.expand(
+      child: FittedBox(
+        fit: BoxFit.contain,
+        clipBehavior: Clip.hardEdge,
+        child: SizedBox(
+          width: w,
+          height: h,
+          child: CameraPreview(controller),
+        ),
+      ),
+    );
+  }
+
+  @override
+  List<double>? detect() => _latestHands.isNotEmpty ? _latestHands.first : null;
+
+  @override
+  List<List<double>> detectMulti() => _latestHands;
+}
+
+HandSource createHandSource() => _MobileHandSource();

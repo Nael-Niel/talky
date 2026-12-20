@@ -35,6 +35,8 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   tflite_flutter: ^0.12.1
+  camera: 0.11.3
+  hand_landmarker: 2.2.0
 
 dev_dependencies:
   flutter_test:
@@ -58,11 +60,16 @@ flutter:
   # the material Icons class.
   uses-material-design: true
   assets:
+    - assets/logo.png
     - assets/model/talky_mlp.tflite
     - assets/model/labels.txt
+    - assets/model/talky_kata_1dcnn.tflite
+    - assets/model/labels_kata.txt
     - assets/model/hand_landmarker.task
     - assets/model/model_weights.json
+    - assets/model/kata_weights.json
     - assets/panduan/
+    - assets/panduan/kata/
 
   # To add assets to your application, add an assets section, like this:
   # assets:
