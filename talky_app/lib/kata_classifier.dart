@@ -4,63 +4,68 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'sibi_classifier.dart';
 import 'tflite_runner.dart';
 
-class KataPredictionResult {
-  final String word;
-  final String displayWord;
-  final double confidence;
-  final double secondConfidence;
-  final int classIndex;
-  final List<MapEntry<String, double>> top3;
-
-  const KataPredictionResult({
-    required this.word,
-    required this.displayWord,
-    required this.confidence,
-    required this.secondConfidence,
-    required this.classIndex,
-    this.top3 = const [],
-  });
-
-  double get margin => confidence - secondConfidence;
-}
-
 class _ConvBlock {
-  final List<List<List<double>>> w; // [outC][kernelSize][inC]
-  final List<double> b; // [outC]
-  final List<double> bnScale; // [outC]
-  final List<double> bnOffset; // [outC]
+  final int inChannels;
+  final int outChannels;
+  final int kernelSize;
+  final int poolSize;
+  // Bobot rata per filter: [f][k * inChannels + c]
+  final List<Float64List> w;
+  final Float64List b;
+  final Float64List bnScale;
+  final Float64List bnOffset;
 
-  _ConvBlock(this.w, this.b, this.bnScale, this.bnOffset);
+  _ConvBlock({
+    required this.inChannels,
+    required this.outChannels,
+    required this.kernelSize,
+    required this.poolSize,
+    required this.w,
+    required this.b,
+    required this.bnScale,
+    required this.bnOffset,
+  });
 }
 
 class _DenseLayer {
-  final List<List<double>> w; // [out][in]
-  final List<double> b; // [out]
+  final int inFeatures;
+  final int outFeatures;
+  final List<Float64List> w; // [out][in]
+  final Float64List b;
   final bool relu;
 
-  _DenseLayer(this.w, this.b, this.relu);
+  _DenseLayer({
+    required this.inFeatures,
+    required this.outFeatures,
+    required this.w,
+    required this.b,
+    required this.relu,
+  });
 }
 
-/// Classifier 1D-CNN untuk 19 kata sapaan dasar:
+/// 1D-CNN untuk Mode Kata BISINDO (19 kelas, input [30, 138]):
 /// - Di Android/iOS memakai `tflite_flutter` (`assets/model/talky_kata_1dcnn.tflite` + `labels_kata.txt`).
-/// - Di Chrome Web / unit test memakai bobot JSON pure Dart (`assets/model/kata_weights.json`).
-/// Input: [1, 30, 132], Output: [1, 19].
+/// - Di Chrome Web / unit test memakai bobot JSON pure Dart (`assets/model/kata_weights.json`)
+///   lengkap dengan `inputBnScale`/`inputBnOffset`.
 class KataClassifier {
   final TfliteModelRunner _tflite = TfliteModelRunner();
   List<String> _labels = [];
+  Float64List? _inputBnScale;
+  Float64List? _inputBnOffset;
   List<_ConvBlock> _convBlocks = [];
   List<_DenseLayer> _denseLayers = [];
   int _sequenceLength = 30;
-  int _featureCount = 132;
+  int _numFeatures = 138;
   Future<void>? _initFuture;
 
   bool get isReady =>
       _labels.isNotEmpty &&
       (_tflite.isReady || (_convBlocks.isNotEmpty && _denseLayers.isNotEmpty));
   int get sequenceLength => _sequenceLength;
-  int get featureCount => _featureCount;
+  int get numFeatures => _numFeatures;
   List<String> get labels => List.unmodifiable(_labels);
 
   Future<void> init({
@@ -68,15 +73,19 @@ class KataClassifier {
     String labelsAssetPath = 'assets/model/labels_kata.txt',
     String weightsAssetPath = 'assets/model/kata_weights.json',
   }) {
-    _initFuture ??= _initInternal(
+    if (isReady) return Future.value();
+    _initFuture ??= _loadModel(
       modelAssetPath: modelAssetPath,
       labelsAssetPath: labelsAssetPath,
       weightsAssetPath: weightsAssetPath,
-    );
+    ).catchError((Object e) {
+      _initFuture = null;
+      throw e;
+    });
     return _initFuture!;
   }
 
-  Future<void> _initInternal({
+  Future<void> _loadModel({
     required String modelAssetPath,
     required String labelsAssetPath,
     required String weightsAssetPath,
@@ -91,149 +100,243 @@ class KataClassifier {
       await _tflite.init(modelAssetPath, threads: 2);
       if (_tflite.inputShape.length >= 3) {
         _sequenceLength = _tflite.inputShape[1];
-        _featureCount = _tflite.inputShape[2];
+        _numFeatures = _tflite.inputShape[2];
       }
       return;
     }
 
     final raw = await rootBundle.loadString(weightsAssetPath);
     final data = jsonDecode(raw) as Map<String, dynamic>;
-    _labels = (data['labels'] as List).cast<String>();
-    _sequenceLength = (data['seqLen'] as num?)?.toInt() ?? 30;
-    _featureCount = (data['features'] as num?)?.toInt() ?? 132;
 
-    _convBlocks = (data['convBlocks'] as List).map((blk) {
-      final w = (blk['w'] as List)
-          .map((oc) => (oc as List)
-              .map((k) =>
-                  (k as List).map((v) => (v as num).toDouble()).toList())
-              .toList())
-          .toList();
-      final b = (blk['b'] as List).map((v) => (v as num).toDouble()).toList();
-      final bnScale =
-          (blk['bnScale'] as List).map((v) => (v as num).toDouble()).toList();
-      final bnOffset =
-          (blk['bnOffset'] as List).map((v) => (v as num).toDouble()).toList();
-      return _ConvBlock(w, b, bnScale, bnOffset);
+    _labels = (data['labels'] as List).cast<String>();
+    _sequenceLength = (data['sequenceLength'] as num?)?.toInt() ?? 30;
+    _numFeatures = (data['numFeatures'] as num?)?.toInt() ?? 138;
+    final inSc = data['inputBnScale'] as List?;
+    final inOff = data['inputBnOffset'] as List?;
+    if (inSc != null && inOff != null && inSc.length == _numFeatures && inOff.length == _numFeatures) {
+      _inputBnScale = Float64List.fromList(inSc.map((v) => (v as num).toDouble()).toList());
+      _inputBnOffset = Float64List.fromList(inOff.map((v) => (v as num).toDouble()).toList());
+    } else {
+      _inputBnScale = null;
+      _inputBnOffset = null;
+    }
+
+    _convBlocks = (data['convBlocks'] as List).map((blkMap) {
+      final blk = blkMap as Map<String, dynamic>;
+      final wRaw = blk['w'] as List; // [out][k][in]
+      final outC = wRaw.length;
+      final kernelSize = (wRaw.first as List).length;
+      final inC = ((wRaw.first as List).first as List).length;
+
+      final wFlat = List<Float64List>.generate(outC, (f) {
+        final fList = Float64List(kernelSize * inC);
+        final filterRaw = wRaw[f] as List;
+        var pos = 0;
+        for (var k = 0; k < kernelSize; k++) {
+          final kRaw = filterRaw[k] as List;
+          for (var c = 0; c < inC; c++) {
+            fList[pos++] = (kRaw[c] as num).toDouble();
+          }
+        }
+        return fList;
+      });
+
+      Float64List toFloatList(String key) => Float64List.fromList(
+            (blk[key] as List).map((v) => (v as num).toDouble()).toList(),
+          );
+
+      return _ConvBlock(
+        inChannels: inC,
+        outChannels: outC,
+        kernelSize: kernelSize,
+        poolSize: (blk['poolSize'] as num).toInt(),
+        w: wFlat,
+        b: toFloatList('b'),
+        bnScale: toFloatList('bnScale'),
+        bnOffset: toFloatList('bnOffset'),
+      );
     }).toList();
 
-    _denseLayers = (data['denseLayers'] as List).map((l) {
-      final w = (l['w'] as List)
-          .map((row) =>
-              (row as List).map((v) => (v as num).toDouble()).toList())
-          .toList();
-      final b = (l['b'] as List).map((v) => (v as num).toDouble()).toList();
-      return _DenseLayer(w, b, l['relu'] as bool);
+    _denseLayers = (data['denseLayers'] as List).map((dlMap) {
+      final dl = dlMap as Map<String, dynamic>;
+      final wRaw = dl['w'] as List; // [out][in]
+      final outF = wRaw.length;
+      final inF = (wRaw.first as List).length;
+
+      final wRows = List<Float64List>.generate(outF, (j) {
+        final row = wRaw[j] as List;
+        return Float64List.fromList(
+          row.map((v) => (v as num).toDouble()).toList(),
+        );
+      });
+
+      final bVec = Float64List.fromList(
+        (dl['b'] as List).map((v) => (v as num).toDouble()).toList(),
+      );
+
+      return _DenseLayer(
+        inFeatures: inF,
+        outFeatures: outF,
+        w: wRows,
+        b: bVec,
+        relu: dl['relu'] as bool,
+      );
     }).toList();
   }
 
-  List<double> _runPureDart(List<List<double>> seq) {
-    var x = seq; // [T, C]
+  /// Menjalankan inferensi pada sekuens [sequenceLength] x [numFeatures].
+  PredictionResult? predict(List<List<double>> sequence) {
+    if (!isReady || sequence.length != _sequenceLength) return null;
 
-    for (final blk in _convBlocks) {
-      final tLen = x.length;
-      final inC = x.first.length;
-      final outC = blk.b.length;
-      final kSize = blk.w.first.length;
-      final pad = kSize ~/ 2;
-
-      // Conv1D (padding='same') + ReLU + BatchNorm (mul + add)
-      final convOut = List<List<double>>.generate(
-        tLen,
-        (_) => List<double>.filled(outC, 0.0),
+    if (_tflite.isReady) {
+      for (final frame in sequence) {
+        if (frame.length != _numFeatures) return null;
+      }
+      final probs = _tflite.run3D(sequence, _labels.length);
+      if (probs == null || probs.length != _labels.length) return null;
+      final idx = List<int>.generate(probs.length, (i) => i)
+        ..sort((a, b) => probs[b].compareTo(probs[a]));
+      final best = idx.first;
+      return PredictionResult(
+        letter: _labels[best],
+        confidence: probs[best],
+        classIndex: best,
+        top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
       );
+    }
 
-      for (var t = 0; t < tLen; t++) {
-        for (var oc = 0; oc < outC; oc++) {
-          var sum = blk.b[oc];
-          final kernelOc = blk.w[oc];
-          for (var k = 0; k < kSize; k++) {
-            final srcT = t + k - pad;
-            if (srcT < 0 || srcT >= tLen) continue;
-            final xRow = x[srcT];
-            final kRow = kernelOc[k];
-            for (var ic = 0; ic < inC; ic++) {
-              sum += kRow[ic] * xRow[ic];
-            }
+    var curLen = _sequenceLength;
+    var curChannels = _numFeatures;
+    var x = Float64List(curLen * curChannels);
+    for (var t = 0; t < curLen; t++) {
+      final frame = sequence[t];
+      if (frame.length != _numFeatures) return null;
+      final base = t * curChannels;
+      if (_inputBnScale != null && _inputBnOffset != null) {
+        final sc = _inputBnScale!;
+        final off = _inputBnOffset!;
+        for (var c = 0; c < curChannels; c++) {
+          x[base + c] = frame[c] * sc[c] + off[c];
+        }
+      } else {
+        for (var c = 0; c < curChannels; c++) {
+          x[base + c] = frame[c];
+        }
+      }
+    }
+
+    // 1. Blok Konvolusi 1D (padding="same", ReLU) -> BatchNorm -> MaxPooling1D(valid)
+    for (final blk in _convBlocks) {
+      final kSize = blk.kernelSize;
+      final padLeft = kSize ~/ 2;
+      final padRight = kSize - 1 - padLeft;
+      final outC = blk.outChannels;
+      final inC = blk.inChannels;
+      final flatLen = kSize * inC;
+
+      // Pre-pad once so all filters compute a single contiguous unrolled dot product
+      final padded = Float64List((curLen + padLeft + padRight) * inC);
+      padded.setRange(padLeft * inC, (padLeft + curLen) * inC, x);
+
+      final convOut = Float64List(curLen * outC);
+      final weights = blk.w;
+      final bVec = blk.b;
+      final scVec = blk.bnScale;
+      final offVec = blk.bnOffset;
+
+      for (var t = 0; t < curLen; t++) {
+        final dstBase = t * outC;
+        final pStart = t * inC;
+        for (var f = 0; f < outC; f++) {
+          final wf = weights[f];
+          var sum = bVec[f];
+          var c = 0;
+          for (; c + 3 < flatLen; c += 4) {
+            final p = pStart + c;
+            sum += wf[c] * padded[p] +
+                wf[c + 1] * padded[p + 1] +
+                wf[c + 2] * padded[p + 2] +
+                wf[c + 3] * padded[p + 3];
           }
-          final reluVal = sum < 0.0 ? 0.0 : sum;
-          convOut[t][oc] = reluVal * blk.bnScale[oc] + blk.bnOffset[oc];
+          for (; c < flatLen; c++) {
+            sum += wf[c] * padded[pStart + c];
+          }
+          final relu = sum > 0.0 ? sum : 0.0;
+          convOut[dstBase + f] = relu * scVec[f] + offVec[f];
         }
       }
 
-      // MaxPooling1D(pool_size=2, strides=2, padding='valid')
-      final poolLen = tLen ~/ 2;
-      final pooled = List<List<double>>.generate(
-        poolLen,
-        (p) {
-          final a = convOut[p * 2];
-          final b = convOut[p * 2 + 1];
-          return List<double>.generate(outC, (c) => max(a[c], b[c]));
-        },
-      );
+      final poolSize = blk.poolSize;
+      final pooledLen = curLen ~/ poolSize;
+      final pooled = Float64List(pooledLen * outC);
+      for (var t = 0; t < pooledLen; t++) {
+        final dstBase = t * outC;
+        final srcBase0 = (t * poolSize) * outC;
+        for (var f = 0; f < outC; f++) {
+          var maxVal = convOut[srcBase0 + f];
+          for (var p = 1; p < poolSize; p++) {
+            final v = convOut[srcBase0 + p * outC + f];
+            if (v > maxVal) maxVal = v;
+          }
+          pooled[dstBase + f] = maxVal;
+        }
+      }
+
       x = pooled;
+      curLen = pooledLen;
+      curChannels = outC;
     }
 
-    // GlobalAveragePooling1D
-    final tOut = x.length;
-    final cOut = x.first.length;
-    var vec = List<double>.filled(cOut, 0.0);
-    for (var t = 0; t < tOut; t++) {
-      final row = x[t];
-      for (var c = 0; c < cOut; c++) {
-        vec[c] += row[c];
+    // 2. GlobalAveragePooling1D sepanjang dimensi waktu
+    var vec = Float64List(curChannels);
+    for (var t = 0; t < curLen; t++) {
+      final base = t * curChannels;
+      for (var c = 0; c < curChannels; c++) {
+        vec[c] += x[base + c];
       }
     }
-    for (var c = 0; c < cOut; c++) {
-      vec[c] /= tOut;
+    final invLen = 1.0 / curLen;
+    for (var c = 0; c < curChannels; c++) {
+      vec[c] *= invLen;
     }
 
-    // Dense layers
-    for (final layer in _denseLayers) {
-      final out = List<double>.filled(layer.b.length, 0.0);
-      for (var j = 0; j < out.length; j++) {
-        final row = layer.w[j];
-        var sum = layer.b[j];
-        for (var i = 0; i < vec.length; i++) {
+    // 3. Dense layers
+    for (final dl in _denseLayers) {
+      final next = Float64List(dl.outFeatures);
+      for (var j = 0; j < dl.outFeatures; j++) {
+        final row = dl.w[j];
+        var sum = dl.b[j];
+        for (var i = 0; i < dl.inFeatures; i++) {
           sum += row[i] * vec[i];
         }
-        out[j] = (layer.relu && sum < 0.0) ? 0.0 : sum;
+        next[j] = (dl.relu && sum < 0.0) ? 0.0 : sum;
       }
-      vec = out;
+      vec = next;
     }
 
-    // Softmax
-    final maxV = vec.reduce(max);
-    final exps = vec.map((v) => exp(v - maxV)).toList();
-    final total = exps.reduce((a, b) => a + b);
-    return exps.map((e) => e / total).toList();
-  }
-
-  KataPredictionResult? predictSequence(List<List<double>> sequence30x132) {
-    if (!isReady) return null;
-    if (sequence30x132.length != _sequenceLength ||
-        sequence30x132.first.length != _featureCount) {
-      return null;
+    // 4. Softmax
+    var maxV = vec[0];
+    for (var i = 1; i < vec.length; i++) {
+      if (vec[i] > maxV) maxV = vec[i];
     }
-
-    final probs = _tflite.isReady
-        ? _tflite.run3D(sequence30x132, _labels.length)
-        : _runPureDart(sequence30x132);
-    if (probs == null || probs.length != _labels.length) return null;
+    final probs = Float64List(vec.length);
+    var total = 0.0;
+    for (var i = 0; i < vec.length; i++) {
+      final e = exp(vec[i] - maxV);
+      probs[i] = e;
+      total += e;
+    }
+    for (var i = 0; i < probs.length; i++) {
+      probs[i] /= total;
+    }
 
     final idx = List<int>.generate(probs.length, (i) => i)
       ..sort((a, b) => probs[b].compareTo(probs[a]));
     final best = idx.first;
-    final second = idx.length > 1 ? idx[1] : best;
 
-    final rawWord = _labels[best];
-    final cleanWord = rawWord.replaceAll('_', ' ');
-
-    return KataPredictionResult(
-      word: rawWord,
-      displayWord: cleanWord,
+    return PredictionResult(
+      letter: _labels[best],
       confidence: probs[best],
-      secondConfidence: idx.length > 1 ? probs[second] : 0.0,
       classIndex: best,
       top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
     );

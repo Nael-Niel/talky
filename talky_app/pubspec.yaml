@@ -66,7 +66,9 @@ flutter:
     - assets/model/talky_kata_1dcnn.tflite
     - assets/model/labels_kata.txt
     - assets/model/hand_landmarker.task
+    - assets/model/pose_landmarker_lite.task
     - assets/model/model_weights.json
+    - assets/model/abjad_bounds.json
     - assets/model/kata_weights.json
     - assets/panduan/
     - assets/panduan/kata/

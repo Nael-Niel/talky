@@ -1,31 +1,21 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app_state.dart';
 import '../app_theme.dart';
 import '../hand_source.dart';
 import '../hand_source_factory.dart';
+import '../hybrid_router.dart';
 import '../jz_detector.dart';
 import '../kata_classifier.dart';
+import '../light_sensor_service.dart';
 import '../sibi_classifier.dart';
 import '../sibi_normalizer.dart';
+import '../sibi_pipeline.dart';
 
-enum _ModeDeteksi { otomatis, huruf, kata }
-
-class _LiveBadgeData {
-  final String label;
-  final double? confidence;
-  final double progress;
-  final bool isWord;
-
-  const _LiveBadgeData({
-    required this.label,
-    this.confidence,
-    this.progress = 0.0,
-    this.isWord = false,
-  });
-}
+enum _ModeUi { otomatis, huruf, kata }
 
 class TranslateScreen extends StatefulWidget {
   const TranslateScreen({super.key});
@@ -35,98 +25,146 @@ class TranslateScreen extends StatefulWidget {
 }
 
 class _TranslateScreenState extends State<TranslateScreen> {
-  // Samakan dengan data latih: true jika 01_collect_data.py memakai cv2.flip.
+  // Sementara untuk pengujian pencahayaan Bab 4 di HP Android.
+  // Ubah ke false jika pengujian selesai agar tampilan kembali bersih.
+  static const bool tampilkanSensorLux = true;
+  // Samakan dengan data latih: true jika 01_collect_data.py & 01_collect_kata.py memakai cv2.flip.
   static const bool cerminUntukModel = true;
-
-  // Parameter stabilisasi Abjad (selaras acuan Python CONFIDENCE_THRESHOLD = 0.60)
-  static const double ambangYakinAbjad = 0.60;
-  static const int jendelaAbjad = 5;
-  static const int minSuaraAbjad = 4;
-  static const int tahanAbjadMs = 750;
-
-  // Parameter stabilisasi Kata Sapaan (1D-CNN [30, 132])
-  static const int panjangSekuensKata = 30;
-  static const int jendelaKata = 5;
-  static const int cooldownKataMs = 1500;
-
-  // Parameter Hybrid Router (Gerak vs Diam)
-  static const int warmupMs = 320;
-  static const int resetHilangMs = 450;
-  static const int autoSpaceMs = 1400;
-  static const double ambangDiam = 0.018;
-
-  _ModeDeteksi _mode = _ModeDeteksi.otomatis;
+  static const Duration _jedaDeteksi = Duration(milliseconds: 8);
+  static const HybridRouterConfig _hybridConfig = HybridRouterConfig(
+    poseGerakAwal: {'I'},
+    graceHilangMs: 350,
+    kataMinFrames: 16,
+    kataJendelaSuara: 3,
+    kataMinSuara: 3,
+    kataCooldownMs: 1000,
+    kataDirectMinWindowRawMotion: 0.11,
+    autoSwitchAbjadConf: 0.90,
+    autoSwitchAbjadFrames: 5,
+    postKataAbjadGuardMs: 650,
+  );
 
   final SibiClassifier _classifier = SibiClassifier();
   final KataClassifier _kataClassifier = KataClassifier();
-  final JzDetector _jzDetector = JzDetector();
+  final JzDetector _jzDetector = JzDetector(
+    flipX: true,
+    enabledLetters: const {'J', 'R'},
+  );
+  late final SibiPipeline _pipeline = SibiPipeline(
+    mlpClassifier: _classifier,
+    jzDetector: _jzDetector,
+  );
+  late final HybridTranslationRouter _router = HybridTranslationRouter(
+    config: _hybridConfig,
+    initialMode: DetectionMode.kata,
+    predictStaticMulti: (features126, {required int handCount}) =>
+        _classifier.predictWithHandGate(
+      features126,
+      handCount: handCount,
+      handFilter: true,
+      oodGate: true,
+    ),
+    predictKata: _kataClassifier.predict,
+    processDynamicJz: ({
+      required List<Landmark3D>? rawLandmarks,
+      List<Landmark3D>? modelLandmarks,
+      required double frameWidth,
+      required double frameHeight,
+      double? nowSec,
+    }) =>
+        _pipeline.processDynamicOnly(
+      rawLandmarks: rawLandmarks,
+      frameWidth: frameWidth,
+      frameHeight: frameHeight,
+      nowSec: nowSec,
+    ),
+    onResetDynamicJz: _jzDetector.reset,
+    isDynamicPoseActive: () => _jzDetector.isTrailPoseActive,
+  );
   final HandSource _source = createHandSource();
-  final ValueNotifier<_LiveBadgeData?> _badgeNotifier = ValueNotifier(null);
   final ScrollController _hasilScroll = ScrollController();
 
-  Timer? _timer;
+  final ValueNotifier<LiveStatusData> _liveData =
+      ValueNotifier(LiveStatusData.idle);
+  final ValueNotifier<LightSensorReading> _luxReading =
+      ValueNotifier(LightSensorReading.empty);
+  StreamSubscription<double>? _luxSub;
+  int _lastLuxUpdateMs = 0;
+
+  int _sesiLoop = 0;
   bool _sedangProses = false;
 
   bool _aktif = false;
   bool _memulai = false;
+  bool _sedangPreload = false;
+  bool _sedangGantiKamera = false;
   bool _depan = true;
+  _ModeUi _modeUi = _ModeUi.otomatis;
+  DetectionMode _subModeAktif = DetectionMode.kata;
   String? _pesanError;
 
   String _hasil = '';
   String _hurufTerakhir = '-';
-  bool _sedangMengeja = false;
-
-  // State stabilisasi Abjad
-  final List<String> _suara = [];
-  String? _kandidat;
-  DateTime? _kandidatSejak;
-  bool _sudahDitulis = false;
-  double _progres = 0;
-
-  // State Hybrid Router & Kata Sapaan
-  DateTime? _tanganMasukSejak;
-  DateTime? _tanganHilangSejak;
-  DateTime? _kataCooldownSampai;
-  KataFrameSample? _prevSlots;
-  int _quietFrames = 0;
-  int _singleHandStreak = 0;
-  DateTime? _lastTwoHandAt;
-  final List<KataFrameSample> _kataBuffer = [];
-  final List<double> _motionBuffer = [];
-  final List<String> _kataSuara = [];
 
   @override
   void initState() {
     super.initState();
-    _preloadModel();
+    _mulaiSensorLux();
+    unawaited(_preloadModelAwal());
   }
 
-  Future<void> _preloadModel() async {
+  void _mulaiSensorLux() {
+    if (!tampilkanSensorLux || !LightSensorService.isSupportedPlatform) {
+      return;
+    }
+    _luxSub = LightSensorService.luxStream().listen(
+      (lux) {
+        if (!mounted) return;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final prev = _luxReading.value.lux;
+        if (prev != null &&
+            (lux - prev).abs() < 1.0 &&
+            nowMs - _lastLuxUpdateMs < 300) {
+          return;
+        }
+        _lastLuxUpdateMs = nowMs;
+        _luxReading.value = LightSensorReading(lux: lux);
+      },
+      onError: (Object error) {
+        if (!mounted) return;
+        if (error is PlatformException && error.code == 'UNAVAILABLE') {
+          _luxReading.value = LightSensorReading.notAvailable;
+        } else {
+          _luxReading.value = LightSensorReading.empty;
+        }
+      },
+    );
+  }
+
+  Future<void> _preloadModelAwal() async {
+    _sedangPreload = true;
     try {
       await Future.wait([
-        if (!_classifier.isReady) _classifier.init(),
-        if (!_kataClassifier.isReady) _kataClassifier.init(),
+        _classifier.init(),
+        _kataClassifier.init(),
+        _source.preload(),
       ]);
-      _konfigurasiJz();
     } catch (_) {
-      // Penanganan error akan ditampilkan saat pengguna menekan Mulai kamera
+      // Diabaikan saat preload latar; _mulai() akan mencoba ulang & melapor jika gagal.
+    } finally {
+      if (mounted) setState(() => _sedangPreload = false);
     }
-  }
-
-  void _konfigurasiJz() {
-    final aktif = <String>{};
-    if (!_classifier.labels.contains('J')) aktif.add('J');
-    if (!_classifier.labels.contains('Z')) aktif.add('Z');
-    _jzDetector.enabledLetters = aktif;
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _sesiLoop++;
+    _luxSub?.cancel();
     _source.stop();
     _classifier.close();
     _kataClassifier.close();
-    _badgeNotifier.dispose();
+    _liveData.dispose();
+    _luxReading.dispose();
     _hasilScroll.dispose();
     tanganTerdeteksi.value = false;
     super.dispose();
@@ -138,7 +176,31 @@ class _TranslateScreenState extends State<TranslateScreen> {
       ..showSnackBar(SnackBar(content: Text(pesan)));
   }
 
+  String _ringkasError(Object e) {
+    var pesan = e.toString().trim();
+    const prefixes = ['Error: ', 'Bad state: ', 'Unsupported operation: '];
+    for (final p in prefixes) {
+      if (pesan.startsWith(p)) {
+        pesan = pesan.substring(p.length).trim();
+        break;
+      }
+    }
+    return pesan;
+  }
+
+  void _scrollHasilKeBawah() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_hasilScroll.hasClients) return;
+      _hasilScroll.animateTo(
+        _hasilScroll.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
   Future<void> _mulai() async {
+    if (_memulai || _aktif) return;
     setState(() {
       _memulai = true;
       _pesanError = null;
@@ -148,477 +210,221 @@ class _TranslateScreenState extends State<TranslateScreen> {
         if (!_classifier.isReady) _classifier.init(),
         if (!_kataClassifier.isReady) _kataClassifier.init(),
       ]);
-      _konfigurasiJz();
       await _source.setNumHands(2);
       await _source.start(depan: _depan);
-      _timer?.cancel();
-      _timer = Timer.periodic(const Duration(milliseconds: 85), (_) => _proses());
-      if (mounted) setState(() => _aktif = true);
+      if (!mounted) {
+        await _source.stop();
+        return;
+      }
+      _jzDetector.flipX = _depan;
+      _resetPengenalan();
+      _liveData.value = LiveStatusData.idle;
+      setState(() => _aktif = true);
+      _sesiLoop++;
+      _jadwalkanProses();
     } catch (e) {
-      _pesanError = 'Gagal membuka kamera: $e\n'
-          'Pastikan izin kamera diberikan pada aplikasi.';
+      if (mounted) {
+        setState(() {
+          _pesanError = 'Gagal membuka kamera: ${_ringkasError(e)}\n'
+              'Pastikan izin kamera diberikan.';
+        });
+      }
     } finally {
       if (mounted) setState(() => _memulai = false);
     }
   }
 
   Future<void> _berhenti() async {
-    _timer?.cancel();
+    _sesiLoop++;
     await _source.stop();
-    _resetSemuaPelacakan();
+    _resetPengenalan();
     tanganTerdeteksi.value = false;
+    _liveData.value = LiveStatusData.idle;
     if (mounted) {
       setState(() => _aktif = false);
     }
   }
 
   Future<void> _gantiKamera() async {
-    if (!_aktif || _memulai) {
+    if (!_aktif) {
       _info('Nyalakan kamera dulu');
       return;
     }
-    setState(() => _memulai = true);
-    _resetSemuaPelacakan();
-    _depan = !_depan;
+    if (_memulai || _sedangGantiKamera) return;
+
+    final depanSebelumnya = _depan;
+    final targetDepan = !depanSebelumnya;
+
+    setState(() => _sedangGantiKamera = true);
+    _sesiLoop++;
     try {
-      await _source.start(depan: _depan);
-      if (mounted) {
-        _info(_depan ? 'Kamera depan aktif' : 'Kamera belakang aktif');
-      }
+      await _source.switchCamera(depan: targetDepan);
+      if (!mounted) return;
+      _depan = targetDepan;
+      _jzDetector.flipX = targetDepan;
+      _resetPengenalan();
+      _liveData.value = LiveStatusData.idle;
     } catch (e) {
-      _depan = !_depan;
-      _info('Gagal beralih kamera: $e');
+      _depan = depanSebelumnya;
+      _jzDetector.flipX = depanSebelumnya;
+      if (mounted) {
+        _info('Gagal mengganti kamera: ${_ringkasError(e)}');
+      }
     } finally {
-      if (mounted) setState(() => _memulai = false);
+      if (mounted) {
+        setState(() => _sedangGantiKamera = false);
+        if (_aktif) _jadwalkanProses();
+      }
     }
   }
 
-  void _resetSemuaPelacakan() {
-    _resetPengenalanAbjad();
-    _resetKataBuffer();
-    _jzDetector.reset();
-    _tanganMasukSejak = null;
-    _tanganHilangSejak = null;
-    _prevSlots = null;
-    _quietFrames = 0;
-    _singleHandStreak = 0;
-    _lastTwoHandAt = null;
-    _badgeNotifier.value = null;
+  void _jadwalkanProses() {
+    final sesi = _sesiLoop;
+    Future.delayed(_jedaDeteksi, () {
+      if (!mounted || !_aktif || _sedangGantiKamera || sesi != _sesiLoop) {
+        return;
+      }
+      _proses();
+      if (mounted && _aktif && !_sedangGantiKamera && sesi == _sesiLoop) {
+        _jadwalkanProses();
+      }
+    });
   }
 
-  void _resetPengenalanAbjad() {
-    _suara.clear();
-    _kandidat = null;
-    _kandidatSejak = null;
-    _sudahDitulis = false;
-    _progres = 0;
+  void _resetPengenalan() {
+    _router.resetAll();
   }
 
-  void _resetKataBuffer() {
-    _kataBuffer.clear();
-    _motionBuffer.clear();
-    _kataSuara.clear();
+  void _pilihModeUi(_ModeUi target) {
+    if (_modeUi == target) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    switch (target) {
+      case _ModeUi.otomatis:
+        _router.setMode(
+          DetectionMode.kata,
+          nowMs: nowMs,
+          lockAutoSwitch: false,
+        );
+      case _ModeUi.huruf:
+        _router.setMode(
+          DetectionMode.abjad,
+          nowMs: nowMs,
+          lockAutoSwitch: true,
+        );
+      case _ModeUi.kata:
+        _router.setMode(
+          DetectionMode.kata,
+          nowMs: nowMs,
+          lockAutoSwitch: true,
+        );
+    }
+    _liveData.value = LiveStatusData.idle;
+    setState(() {
+      _modeUi = target;
+      _subModeAktif = _router.mode;
+    });
   }
 
   void _proses() {
-    if (!_aktif || _memulai || _sedangProses) return;
+    if (!_aktif || _sedangGantiKamera || _sedangProses) {
+      return;
+    }
     _sedangProses = true;
     try {
-      final rawSamples = _source.detectMultiWithHandedness();
-      final validSamples =
-          rawSamples.where((h) => h.landmarks.length == 63).take(2).toList();
+      final mentah = _source.detectMulti();
+      final handCount =
+          (mentah != null && mentah.length >= 129) ? mentah[0].round() : 0;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final videoSize = _source.videoSize;
+      final vw = videoSize.width > 0 ? videoSize.width : 480.0;
+      final vh = videoSize.height > 0 ? videoSize.height : 360.0;
 
-      if (validSamples.isEmpty) {
-        _tanganHilang();
+      if (mentah == null || handCount <= 0) {
+        final step = _router.processFrame(
+          hands: const [],
+          isNewFrame: true,
+          frameWidth: vw,
+          frameHeight: vh,
+          nowMs: nowMs,
+        );
+        _terapkanHasilRouter(step);
         return;
       }
 
-      final sekarang = DateTime.now();
-      if (_tanganHilangSejak != null) {
-        final jedaHilang = sekarang.difference(_tanganHilangSejak!).inMilliseconds;
-        if (jedaHilang > resetHilangMs) {
-          _tanganMasukSejak = sekarang;
-          _resetPengenalanAbjad();
-          _resetKataBuffer();
-          _prevSlots = null;
-          _quietFrames = 0;
-          _singleHandStreak = 0;
-          _lastTwoHandAt = null;
+      final isNewFrame = mentah.length >= 130 ? mentah[129] > 0.5 : true;
+      final hands = <HybridHandInput>[];
+      for (var h = 0; h < handCount && h < 2; h++) {
+        final offset = 1 + h * 64;
+        final code = mentah[offset];
+        final String modelHanded;
+        if (code > 0.5) {
+          modelHanded = cerminUntukModel ? 'Left' : 'Right';
+        } else if (code < -0.5) {
+          modelHanded = cerminUntukModel ? 'Right' : 'Left';
+        } else {
+          modelHanded = '?';
         }
-        _tanganHilangSejak = null;
-      } else {
-        _tanganMasukSejak ??= sekarang;
-      }
 
-      final cermin = _depan && cerminUntukModel;
-      final modelHands = <DetectedHand>[];
-      for (final sample in validSamples) {
-        final mentah = sample.landmarks;
-        final pts = <Landmark3D>[];
+        final rawPts = <Landmark3D>[];
+        final modelPts = <Landmark3D>[];
         for (var i = 0; i < 21; i++) {
-          final x = mentah[i * 3];
-          final y = mentah[i * 3 + 1];
-          final z = mentah[i * 3 + 2];
-          pts.add(Landmark3D(x: cermin ? 1 - x : x, y: y, z: z));
+          final base = offset + 1 + i * 3;
+          final x = mentah[base];
+          final y = mentah[base + 1];
+          final z = mentah[base + 2];
+          rawPts.add(Landmark3D(x: x, y: y, z: z));
+          modelPts.add(
+            Landmark3D(x: cerminUntukModel ? 1 - x : x, y: y, z: z),
+          );
         }
-        String? hd = sample.handedness;
-        if (cermin && hd != null) {
-          hd = hd == 'Left' ? 'Right' : (hd == 'Right' ? 'Left' : hd);
-        }
-        modelHands.add(DetectedHand(landmarks: pts, handedness: hd));
+        hands.add(HybridHandInput(
+          rawLandmarks: rawPts,
+          modelLandmarks: modelPts,
+          modelHandedness: modelHanded,
+        ));
       }
 
-      if (modelHands.length >= 2) {
-        _singleHandStreak = 0;
-        _lastTwoHandAt = sekarang;
-      } else {
-        _singleHandStreak++;
+      List<double>? poseMeta5;
+      if (mentah.length >= 135 && mentah[132] > 1e-6) {
+        poseMeta5 = <double>[
+          cerminUntukModel ? 1.0 - mentah[130] : mentah[130],
+          mentah[131],
+          mentah[132],
+          mentah[133],
+          cerminUntukModel ? -mentah[134] : mentah[134],
+        ];
       }
 
-      final wristsClose = modelHands.length >= 2 &&
-          (modelHands[0].landmarks[0].x - modelHands[1].landmarks[0].x).abs() < 0.14;
-      final hasExplicitHd = wristsClose &&
-          modelHands[0].handedness != null &&
-          modelHands[1].handedness != null &&
-          modelHands[0].handedness != modelHands[1].handedness;
-
-      final primaryPts = modelHands.first.landmarks;
-      final slots = SibiNormalizer.alignWithPrevious(
-        SibiNormalizer.extractTwoHandSlots(modelHands),
-        _prevSlots,
-        hasExplicitHandedness: hasExplicitHd,
+      final step = _router.processFrame(
+        hands: hands,
+        isNewFrame: isNewFrame,
+        frameWidth: vw,
+        frameHeight: vh,
+        nowMs: nowMs,
+        poseMeta5: poseMeta5,
       );
-      tanganTerdeteksi.value = true;
-
-      // Entry Warm-up Guard: tahan pembacaan saat tangan baru masuk frame
-      if (sekarang.difference(_tanganMasukSejak!).inMilliseconds < warmupMs) {
-        _prevSlots = slots;
-        _quietFrames = 0;
-        _badgeNotifier.value = const _LiveBadgeData(label: 'Siapkan pose...');
-        return;
-      }
-
-      final stepMotion = SibiNormalizer.computeSlotMotion(slots, _prevSlots);
-      _prevSlots = slots;
-
-      final size = _source.videoSize;
-      final w = size.width > 0 ? size.width : 480.0;
-      final h = size.height > 0 ? size.height : 640.0;
-
-      // 1. Cek huruf gerak J / Z (aktif di mode Otomatis atau Huruf, hanya 1 tangan)
-      if (_mode != _ModeDeteksi.kata &&
-          _jzDetector.enabledLetters.isNotEmpty &&
-          modelHands.length == 1) {
-        final detectedJz = _jzDetector.update(primaryPts, w, h);
-        final activeJz = detectedJz ?? _jzDetector.current();
-
-        if (detectedJz != null) {
-          _tulisHuruf(detectedJz);
-          _resetPengenalanAbjad();
-          _resetKataBuffer();
-        }
-
-        if (activeJz != null) {
-          _badgeNotifier.value = _LiveBadgeData(
-            label: activeJz,
-            confidence: 1.0,
-            progress: 1.0,
-          );
-          return;
-        }
-      }
-
-      // 2. Pantau kondisi diam vs bergerak dan isi buffer Kata Sapaan (jika bukan mode Huruf)
-      var adaGerakKata = false;
-      if (_mode != _ModeDeteksi.huruf) {
-        if (stepMotion <= ambangDiam) {
-          _quietFrames++;
-          if (_quietFrames >= 10 && _kataSuara.isNotEmpty) {
-            _kataSuara.clear();
-          }
-          if (_quietFrames >= 16 && _kataBuffer.isNotEmpty) {
-            _resetKataBuffer();
-          }
-        } else {
-          _quietFrames = 0;
-        }
-
-        if (slots.hasAnyHand) {
-          _kataBuffer.add(slots);
-          _motionBuffer.add(stepMotion);
-          if (_kataBuffer.length > panjangSekuensKata) _kataBuffer.removeAt(0);
-          if (_motionBuffer.length > panjangSekuensKata) _motionBuffer.removeAt(0);
-        }
-
-        final sedangCooldownKata = _kataCooldownSampai != null &&
-            sekarang.isBefore(_kataCooldownSampai!);
-
-        final khususKata = _mode == _ModeDeteksi.kata;
-        final minFrames = khususKata ? 16 : 20;
-        final minSuara = khususKata ? 3 : 4;
-        final minMargin = khususKata ? 0.20 : 0.28;
-        final minConfKata = khususKata
-            ? (modelHands.length >= 2 ? 0.72 : 0.76)
-            : (modelHands.length >= 2 ? 0.84 : 0.86);
-
-        final trimmedKata = SibiNormalizer.extractActiveGestureWindow(
-          _kataBuffer,
-          _motionBuffer,
-          minFrames: minFrames,
-        );
-
-        adaGerakKata = _quietFrames < 8 &&
-            SibiNormalizer.isDynamicWordMotion(
-              frames: trimmedKata.frames,
-              motionHistory: trimmedKata.motions,
-              minActiveFrames: minFrames,
-              minFullWristRange: khususKata ? 0.065 : 0.085,
-              minScaleRatio: khususKata ? 1.16 : 1.22,
-              minShapeSpread: khususKata ? 0.085 : 0.11,
-            );
-
-        // 3. Jalur Kata Sapaan (1D-CNN [1, 30, 132])
-        if (_kataClassifier.isReady &&
-            !sedangCooldownKata &&
-            trimmedKata.frames.length >= minFrames &&
-            adaGerakKata) {
-          var kr = _kataClassifier.predictSequence(
-            SibiNormalizer.buildKataSequenceFeatures(
-              trimmedKata.frames,
-              sequenceLength: panjangSekuensKata,
-              resampleShort: true,
-            ),
-          );
-
-          final hanyaTanganKiri = trimmedKata.frames
-              .every((f) => f.rightSlot == null && f.leftSlot != null);
-          if (hanyaTanganKiri && (kr == null || kr.confidence < 0.75)) {
-            final alt = _kataClassifier.predictSequence(
-              SibiNormalizer.buildKataSequenceFeatures(
-                SibiNormalizer.mirrorLeftToRightSlot(trimmedKata.frames),
-                sequenceLength: panjangSekuensKata,
-                resampleShort: true,
-              ),
-            );
-            if (alt != null && (kr == null || alt.confidence > kr.confidence)) {
-              kr = alt;
-            }
-          }
-
-          if (kr != null &&
-              kr.confidence >= minConfKata &&
-              kr.margin >= minMargin) {
-            _kataSuara.add(kr.displayWord);
-            if (_kataSuara.length > jendelaKata) _kataSuara.removeAt(0);
-
-            final hitung = <String, int>{};
-            for (final w in _kataSuara) {
-              hitung[w] = (hitung[w] ?? 0) + 1;
-            }
-            final terbanyak =
-                hitung.entries.reduce((a, b) => a.value >= b.value ? a : b);
-
-            if (terbanyak.value >= minSuara) {
-              _tulisKata(terbanyak.key);
-              _kataCooldownSampai =
-                  sekarang.add(const Duration(milliseconds: cooldownKataMs));
-              _resetKataBuffer();
-              _resetPengenalanAbjad();
-              _jzDetector.reset();
-              _badgeNotifier.value = _LiveBadgeData(
-                label: terbanyak.key,
-                confidence: kr.confidence,
-                progress: 1.0,
-                isWord: true,
-              );
-              return;
-            }
-          } else {
-            _kataSuara.add('-');
-            if (_kataSuara.length > jendelaKata) _kataSuara.removeAt(0);
-          }
-
-          if (kr != null && kr.confidence >= 0.55) {
-            _badgeNotifier.value = _LiveBadgeData(
-              label: kr.displayWord,
-              confidence: kr.confidence,
-              progress:
-                  (_kataSuara.where((w) => w == kr!.displayWord).length / minSuara)
-                      .clamp(0.0, 1.0),
-              isWord: true,
-            );
-            return;
-          }
-        }
-      }
-
-      if (_mode == _ModeDeteksi.kata) {
-        _badgeNotifier.value = _LiveBadgeData(
-          label: adaGerakKata ? 'Membaca kata...' : 'Gerakkan kata...',
-        );
-        return;
-      }
-
-      // 4. Jalur Ejaan Abjad (MLP 63 SIBI atau 126 BISINDO)
-      // Lindungi deteksi 2 tangan dari kedipan oklusi sesaat (1-2 frame hilang 1 tangan, mis. huruf D)
-      final baruSajaDuaTangan = _lastTwoHandAt != null &&
-          sekarang.difference(_lastTwoHandAt!).inMilliseconds < 350;
-      if (modelHands.length == 1 &&
-          _singleHandStreak < 3 &&
-          baruSajaDuaTangan) {
-        if (_kandidat != null) {
-          _badgeNotifier.value = _LiveBadgeData(
-            label: _kandidat!,
-            progress: _progres,
-          );
-        }
-        return;
-      }
-
-      PredictionResult? r;
-      if (_classifier.isReady) {
-        if (_classifier.inputSize == 126) {
-          final norm126 = SibiNormalizer.slotsTo126(slots);
-          r = norm126 == null
-              ? null
-              : _classifier.predict(norm126, handCount: modelHands.length);
-        } else {
-          final norm63 = SibiNormalizer.normalize(primaryPts);
-          r = norm63 == null ? null : _classifier.predict(norm63);
-        }
-      }
-
-      final infoTangan = '${modelHands.length} tangan';
-      if (r == null) {
-        _badgeNotifier.value = _LiveBadgeData(
-          label: adaGerakKata ? 'Membaca kata...' : 'Membaca ($infoTangan)...',
-        );
-        return;
-      }
-
-      // Motion Gate Abjad: jika tangan masih bergerak aktif, tunda timer hold-to-type
-      if (stepMotion > ambangDiam) {
-        if (_kandidat != null && !_sudahDitulis) {
-          _kandidatSejak = sekarang;
-          _progres = 0;
-        }
-        _badgeNotifier.value = _LiveBadgeData(
-          label: adaGerakKata ? 'Membaca kata...' : r.letter,
-          confidence: adaGerakKata ? null : r.confidence,
-          progress: 0.0,
-        );
-        return;
-      }
-
-      _stabilkanAbjad(r, sedangGerakKata: adaGerakKata);
-      _badgeNotifier.value = _LiveBadgeData(
-        label: r.letter,
-        confidence: r.confidence,
-        progress: _progres,
-      );
+      _terapkanHasilRouter(step);
     } finally {
       _sedangProses = false;
     }
   }
 
-  void _scrollHasilKeBawah() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_hasilScroll.hasClients) {
-        _hasilScroll.jumpTo(_hasilScroll.position.maxScrollExtent);
-      }
-    });
-  }
-
-  void _tulisHuruf(String huruf) {
+  void _terapkanHasilRouter(HybridStepResult step) {
+    final status = step.liveStatus;
+    tanganTerdeteksi.value = status.hasHand;
     if (!mounted) return;
-    setState(() {
-      _hasil += huruf;
-      _hurufTerakhir = huruf;
-      _sedangMengeja = true;
-    });
-    _scrollHasilKeBawah();
-  }
-
-  void _tulisKata(String kata) {
-    if (!mounted) return;
-    setState(() {
-      if (_hasil.isNotEmpty && !_hasil.endsWith(' ')) {
-        _hasil += ' ';
+    _liveData.value = status;
+    final subModeBerubah =
+        step.modeSwitchedTo != null && _subModeAktif != _router.mode;
+    if (step.commit != null || step.autoSpaceAdded || subModeBerubah) {
+      setState(() {
+        _subModeAktif = _router.mode;
+        _hasil = _router.composer.text;
+        _hurufTerakhir = _router.composer.lastTokenLabel;
+      });
+      if (step.commit != null || step.autoSpaceAdded) {
+        _scrollHasilKeBawah();
       }
-      _hasil += '$kata ';
-      _hurufTerakhir = kata;
-      _sedangMengeja = false;
-    });
-    _scrollHasilKeBawah();
-  }
-
-  void _tanganHilang() {
-    final sekarang = DateTime.now();
-    _tanganHilangSejak ??= sekarang;
-    final lamaHilang = sekarang.difference(_tanganHilangSejak!).inMilliseconds;
-
-    if (lamaHilang > resetHilangMs) {
-      _jzDetector.reset();
-      _resetPengenalanAbjad();
-      _resetKataBuffer();
-      _tanganMasukSejak = null;
-      _prevSlots = null;
-      _quietFrames = 0;
-      _singleHandStreak = 0;
-      _lastTwoHandAt = null;
-    }
-
-    if (lamaHilang >= autoSpaceMs &&
-        _sedangMengeja &&
-        _hasil.isNotEmpty &&
-        !_hasil.endsWith(' ')) {
-      _sedangMengeja = false;
-      if (mounted) {
-        setState(() => _hasil += ' ');
-      }
-    }
-
-    tanganTerdeteksi.value = false;
-    if (_badgeNotifier.value != null) {
-      _badgeNotifier.value = null;
-    }
-  }
-
-  void _stabilkanAbjad(PredictionResult r, {bool sedangGerakKata = false}) {
-    _suara.add(r.confidence >= ambangYakinAbjad ? r.letter : '-');
-    if (_suara.length > jendelaAbjad) _suara.removeAt(0);
-
-    final hitung = <String, int>{};
-    for (final s in _suara) {
-      hitung[s] = (hitung[s] ?? 0) + 1;
-    }
-    final terbanyak = hitung.entries.reduce((a, b) => a.value >= b.value ? a : b);
-    if (terbanyak.key == '-' || terbanyak.value < minSuaraAbjad) {
-      _progres = 0;
-      return;
-    }
-
-    final stabil = terbanyak.key;
-    final sekarang = DateTime.now();
-    if (stabil != _kandidat) {
-      _kandidat = stabil;
-      _kandidatSejak = sekarang;
-      _sudahDitulis = false;
-      _progres = 0;
-      return;
-    }
-    final lama = sekarang.difference(_kandidatSejak!).inMilliseconds;
-    _progres = _sudahDitulis ? 1.0 : (lama / tahanAbjadMs).clamp(0.0, 1.0);
-
-    // Buffer Isolation: jika pose tangan benar-benar diam stabil mengarah ke Abjad, kosongkan buffer kata
-    if (!_sudahDitulis && !sedangGerakKata && lama >= 350 && _kataBuffer.isNotEmpty) {
-      _resetKataBuffer();
-    }
-
-    if (!_sudahDitulis && lama >= tahanAbjadMs) {
-      _sudahDitulis = true;
-      _resetKataBuffer();
-      _tulisHuruf(stabil);
     }
   }
 
@@ -627,15 +433,18 @@ class _TranslateScreenState extends State<TranslateScreen> {
     _info('Disimpan ke Riwayat');
   }
 
-  void _hapus() => setState(() {
-        _hasil = '';
-        _hurufTerakhir = '-';
-        _sedangMengeja = false;
-      });
+  void _hapus() {
+    _router.composer.clear();
+    setState(() {
+      _hasil = _router.composer.text;
+      _hurufTerakhir = _router.composer.lastTokenLabel;
+    });
+  }
 
   void _hapusSatu() {
     if (_hasil.isEmpty) return;
-    setState(() => _hasil = _hasil.substring(0, _hasil.length - 1));
+    _router.composer.backspace();
+    setState(() => _hasil = _router.composer.text);
   }
 
   @override
@@ -663,18 +472,11 @@ class _TranslateScreenState extends State<TranslateScreen> {
   }
 
   Widget _pilihanMode() {
-    Widget chip(_ModeDeteksi m, String label) {
-      final pilih = _mode == m;
+    Widget chip(_ModeUi m, String label) {
+      final pilih = _modeUi == m;
       return Expanded(
         child: GestureDetector(
-          onTap: () {
-            if (_mode == m) return;
-            setState(() => _mode = m);
-            _resetPengenalanAbjad();
-            _resetKataBuffer();
-            _jzDetector.reset();
-            _badgeNotifier.value = null;
-          },
+          onTap: () => _pilihModeUi(m),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 160),
             padding: const EdgeInsets.symmetric(vertical: 7),
@@ -701,16 +503,31 @@ class _TranslateScreenState extends State<TranslateScreen> {
 
     return Row(
       children: [
-        chip(_ModeDeteksi.otomatis, 'Otomatis'),
+        chip(_ModeUi.otomatis, 'Otomatis'),
         const SizedBox(width: 8),
-        chip(_ModeDeteksi.huruf, 'Huruf (A-Z)'),
+        chip(_ModeUi.huruf, 'Huruf (A-Z)'),
         const SizedBox(width: 8),
-        chip(_ModeDeteksi.kata, 'Kata Sapaan'),
+        chip(_ModeUi.kata, 'Kata Sapaan'),
       ],
     );
   }
 
+  String _teksPetunjukBawah() {
+    if (!_aktif) return 'Posisikan tangan di dalam bingkai';
+    switch (_modeUi) {
+      case _ModeUi.huruf:
+        return 'Mode Huruf • Tahan pose BISINDO (1–2 tangan) atau gerak J/R';
+      case _ModeUi.kata:
+        return 'Mode Kata • Gerakkan tangan untuk menerjemahkan kata sapaan';
+      case _ModeUi.otomatis:
+        return _subModeAktif == DetectionMode.kata
+            ? 'Otomatis (Kata) • Tahan pose huruf sebentar untuk pindah ke Abjad'
+            : 'Otomatis (Abjad) • Turunkan tangan ~1,4 dtk untuk balik ke Kata';
+    }
+  }
+
   Widget _kartuKamera() {
+    final sibuk = _memulai || _sedangGantiKamera;
     return Container(
       decoration: BoxDecoration(
         color: AppColors.tealGelap,
@@ -743,10 +560,12 @@ class _TranslateScreenState extends State<TranslateScreen> {
             Positioned(
               top: 14,
               left: 14,
-              child: ValueListenableBuilder<_LiveBadgeData?>(
-                valueListenable: _badgeNotifier,
-                builder: (_, data, __) {
-                  if (data == null) return const SizedBox.shrink();
+              child: ValueListenableBuilder<LiveStatusData>(
+                valueListenable: _liveData,
+                builder: (context, data, _) {
+                  if (data.phase == HybridPhase.idle) {
+                    return const SizedBox.shrink();
+                  }
                   return _lencanaLive(data);
                 },
               ),
@@ -756,27 +575,39 @@ class _TranslateScreenState extends State<TranslateScreen> {
             right: 12,
             child: Row(
               children: [
-                _bulat(_aktif ? Icons.videocam_off_outlined : Icons.videocam_outlined,
-                    _aktif ? _berhenti : _mulai),
+                _bulat(
+                  _aktif ? Icons.videocam_off_outlined : Icons.videocam_outlined,
+                  _aktif ? _berhenti : _mulai,
+                  nonaktif: sibuk,
+                ),
                 const SizedBox(width: 8),
                 _bulat(
                   Icons.autorenew_rounded,
                   _gantiKamera,
+                  nonaktif: sibuk,
+                  loading: _sedangGantiKamera,
                 ),
               ],
             ),
           ),
+          if (tampilkanSensorLux)
+            Positioned(
+              top: 66,
+              right: 12,
+              child: ValueListenableBuilder<LightSensorReading>(
+                valueListenable: _luxReading,
+                builder: (context, reading, _) => _lencanaLux(reading),
+              ),
+            ),
           if (!_aktif) _ajakMulai(),
           Positioned(
             left: 12,
             right: 12,
-            bottom: 14,
+            bottom: 12,
             child: Text(
-              _aktif
-                  ? 'Tahan pose untuk huruf, atau gerakkan tangan untuk kata sapaan'
-                  : 'Posisikan tangan di dalam bingkai',
+              _teksPetunjukBawah(),
               textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+              style: const TextStyle(color: Colors.white, fontSize: 12),
             ),
           ),
         ],
@@ -784,13 +615,65 @@ class _TranslateScreenState extends State<TranslateScreen> {
     );
   }
 
-  Widget _bulat(IconData ikon, VoidCallback onTap) {
+  Widget _lencanaLux(LightSensorReading reading) {
+    if (reading.lux == null && !reading.unavailable) {
+      return const SizedBox.shrink();
+    }
+    final Color iconColor;
+    final String teks;
+    if (reading.lux != null) {
+      final cat = classifyLux(reading.lux!);
+      iconColor = cat.color;
+      teks = formatLuxLabel(reading.lux!);
+    } else {
+      iconColor = Colors.white70;
+      teks = 'Lux: N/A';
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.black54,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.light_mode_outlined, size: 14, color: iconColor),
+          const SizedBox(width: 5),
+          Text(
+            teks,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bulat(
+    IconData ikon,
+    VoidCallback onTap, {
+    bool nonaktif = false,
+    bool loading = false,
+  }) {
     return Material(
       color: Colors.black38,
       shape: const CircleBorder(),
       child: IconButton(
-        icon: Icon(ikon, color: Colors.white),
-        onPressed: _memulai ? null : onTap,
+        icon: loading
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white,
+                ),
+              )
+            : Icon(ikon, color: Colors.white),
+        onPressed: nonaktif ? null : onTap,
       ),
     );
   }
@@ -807,7 +690,8 @@ class _TranslateScreenState extends State<TranslateScreen> {
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
                 child: Text(_pesanError!,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.orangeAccent, fontSize: 12)),
+                    style: const TextStyle(
+                        color: Colors.orangeAccent, fontSize: 12)),
               ),
             FilledButton.icon(
               onPressed: _memulai ? null : _mulai,
@@ -815,7 +699,11 @@ class _TranslateScreenState extends State<TranslateScreen> {
                   ? const SizedBox(
                       width: 16,
                       height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
                   : const Icon(Icons.videocam),
               label: Text(_memulai ? 'Memuat...' : 'Mulai kamera'),
               style: FilledButton.styleFrom(
@@ -824,20 +712,61 @@ class _TranslateScreenState extends State<TranslateScreen> {
                 disabledForegroundColor: Colors.white,
               ),
             ),
-            const SizedBox(height: 28),
+            if (_sedangPreload && !_memulai) ...[
+              const SizedBox(height: 6),
+              const Text(
+                'Menyiapkan model AI di latar...',
+                style: TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ],
+            const SizedBox(height: 24),
           ],
         ),
       ),
     );
   }
 
-  Widget _lencanaLive(_LiveBadgeData data) {
-    final confText = data.confidence != null
-        ? '  ${(data.confidence! * 100).toStringAsFixed(0)}%'
-        : '';
-    final awalan = data.confidence == null
-        ? ''
-        : (data.isWord ? 'Kata: ' : 'Huruf: ');
+  Widget _lencanaLive(LiveStatusData data) {
+    final String teks;
+    final bool isWord = data.phase == HybridPhase.bufferingKata ||
+        data.phase == HybridPhase.cooldownKata;
+    switch (data.phase) {
+      case HybridPhase.warmup:
+        teks = 'Siapkan pose...';
+      case HybridPhase.drawingJz:
+        if (data.progress >= 1.0 && data.label != null) {
+          teks =
+              'Huruf: ${data.label}  ${(data.confidence * 100).toStringAsFixed(0)}%';
+        } else {
+          teks = 'Menggambar ${data.label ?? 'J/R'}...';
+        }
+      case HybridPhase.cooldownKata:
+        teks = 'Kata tercatat • Jeda / turunkan tangan...';
+      case HybridPhase.bufferingKata:
+        if (!data.isMoving && data.progress == 0) {
+          teks = 'Siap • Gerakkan tangan untuk kata...';
+        } else if (data.handCount == 1 && data.bufferCount < 6) {
+          teks = 'Mendeteksi gerakan...';
+        } else if (data.label != null &&
+            data.confidence >= _hybridConfig.kataAmbangTampil) {
+          teks =
+              'Kata: ${data.label}  ${(data.confidence * 100).toStringAsFixed(0)}%';
+        } else {
+          teks =
+              'Membaca gerakan kata... (${data.bufferCount}/${data.bufferTarget})';
+        }
+      case HybridPhase.stabilizingAbjad:
+        if (data.label != null) {
+          teks =
+              'Huruf: ${data.label}  ${(data.confidence * 100).toStringAsFixed(0)}%';
+        } else if (data.hint != null) {
+          teks = data.hint!;
+        } else {
+          teks = 'Menstabilkan pose...';
+        }
+      case HybridPhase.idle:
+        teks = 'Posisikan tangan...';
+    }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
@@ -849,22 +778,22 @@ class _TranslateScreenState extends State<TranslateScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            '$awalan${data.label}$confText',
+            teks,
             style: const TextStyle(
-                color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
+                color: Colors.white,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700),
           ),
-          if (data.confidence != null) ...[
-            const SizedBox(height: 4),
-            SizedBox(
-              width: 96,
-              child: LinearProgressIndicator(
-                value: data.progress,
-                minHeight: 4,
-                color: data.isWord ? AppColors.hijau : AppColors.emas,
-                backgroundColor: Colors.white24,
-              ),
+          const SizedBox(height: 4),
+          SizedBox(
+            width: 140,
+            child: LinearProgressIndicator(
+              value: data.progress,
+              minHeight: 4,
+              color: isWord ? AppColors.hijau : AppColors.emas,
+              backgroundColor: Colors.white24,
             ),
-          ],
+          ),
         ],
       ),
     );
@@ -913,14 +842,16 @@ class _TranslateScreenState extends State<TranslateScreen> {
               ),
               const SizedBox(width: 8),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(16),
                 ),
                 child: Text(
                   'Terakhir: $_hurufTerakhir',
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                      fontSize: 12, fontWeight: FontWeight.w700),
                 ),
               ),
             ],
@@ -963,7 +894,9 @@ class _TranslateScreenState extends State<TranslateScreen> {
               ),
               const SizedBox(width: 10),
               Expanded(
-                  child: _tombol(Icons.delete_outline, 'Hapus', kosong ? null : _hapus)),
+                child: _tombol(
+                    Icons.delete_outline, 'Hapus', kosong ? null : _hapus),
+              ),
             ],
           ),
         ],
@@ -973,7 +906,8 @@ class _TranslateScreenState extends State<TranslateScreen> {
 
   Widget _tombol(IconData ikon, String label, VoidCallback? onTap,
       {bool utama = false}) {
-    final bentuk = RoundedRectangleBorder(borderRadius: BorderRadius.circular(16));
+    final bentuk =
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(16));
     const padding = EdgeInsets.symmetric(horizontal: 6);
     if (utama) {
       return FilledButton.icon(

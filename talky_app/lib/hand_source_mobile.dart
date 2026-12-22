@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/widgets.dart';
@@ -16,9 +17,14 @@ class _MobileHandSource extends HandSource {
   bool _streamActive = false;
   int _lastDetectMs = 0;
   List<List<double>> _latestHands = const [];
+  bool _hasUnreadFrame = false;
+  final Float64List _multiBuf = Float64List(135);
   Size _videoSize = Size.zero;
 
-  static const int _minIntervalMs = 65;
+  static const int _minIntervalMs = 50;
+
+  @override
+  Future<void> preload() async {}
 
   @override
   Future<void> setNumHands(int numHands) async {
@@ -84,11 +90,17 @@ class _MobileHandSource extends HandSource {
     final ps = controller.value.previewSize;
     if (ps != null && ps.width > 0 && ps.height > 0) {
       final rotated = _sensorOrientation == 90 || _sensorOrientation == 270;
-      _videoSize = rotated ? Size(ps.height, ps.width) : Size(ps.width, ps.height);
+      _videoSize =
+          rotated ? Size(ps.height, ps.width) : Size(ps.width, ps.height);
     }
 
     await controller.startImageStream(_onCameraImage);
     _streamActive = true;
+  }
+
+  @override
+  Future<void> switchCamera({required bool depan}) async {
+    await start(depan: depan);
   }
 
   void _onCameraImage(CameraImage image) {
@@ -132,6 +144,7 @@ class _MobileHandSource extends HandSource {
         }
         _latestHands = mapped;
       }
+      _hasUnreadFrame = true;
     } catch (_) {
       // Abaikan frame yang gagal didekode agar stream tidak berhenti
     } finally {
@@ -143,6 +156,7 @@ class _MobileHandSource extends HandSource {
     _streamActive = false;
     _isDetecting = false;
     _latestHands = const [];
+    _hasUnreadFrame = false;
     _videoSize = Size.zero;
 
     final controller = _controller;
@@ -195,7 +209,24 @@ class _MobileHandSource extends HandSource {
   List<double>? detect() => _latestHands.isNotEmpty ? _latestHands.first : null;
 
   @override
-  List<List<double>> detectMulti() => _latestHands;
+  List<double>? detectMulti() {
+    if (_latestHands.isEmpty) return null;
+    _multiBuf.fillRange(0, _multiBuf.length, 0.0);
+    final count = _latestHands.length.clamp(0, 2);
+    _multiBuf[0] = count.toDouble();
+    for (var h = 0; h < count; h++) {
+      final lm = _latestHands[h];
+      if (lm.length < 63) continue;
+      final offset = 1 + h * 64;
+      _multiBuf[offset] = 0.0; // fallback posisi X pergelangan
+      for (var i = 0; i < 63; i++) {
+        _multiBuf[offset + 1 + i] = lm[i];
+      }
+    }
+    _multiBuf[129] = _hasUnreadFrame ? 1.0 : 0.0;
+    _hasUnreadFrame = false;
+    return _multiBuf;
+  }
 }
 
 HandSource createHandSource() => _MobileHandSource();

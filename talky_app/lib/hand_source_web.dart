@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:ui_web' as ui_web;
 
@@ -10,25 +9,39 @@ import 'hand_source.dart';
 external _TalkyHand? get _talkyHand;
 
 extension type _TalkyHand._(JSObject _) implements JSObject {
-  external JSPromise<JSAny?> init(JSString modelUrl);
+  external JSPromise<JSAny?> init(JSString modelUrl, [JSString? poseModelUrl]);
+  external JSPromise<JSAny?> setNumHands(JSNumber numHands);
   external JSPromise<JSAny?> start(JSString facing);
+  external JSPromise<JSAny?> switchCamera(JSString facing);
   external void stop();
-  external JSString detect();
-  external JSString detectMulti();
-  external JSString detectMultiMeta();
+  external JSFloat32Array? detect();
+  external JSFloat32Array? detectMulti();
   external JSString size();
   external JSObject get video;
 }
 
 const _viewType = 'talky-video';
+const _modelAssetUrl = 'assets/assets/model/hand_landmarker.task';
+const _poseModelAssetUrl = 'assets/assets/model/pose_landmarker_lite.task';
 bool _terdaftar = false;
 
-class _WebHandSource extends HandSource {
+class _WebHandSource implements HandSource {
   Size _ukuran = Size.zero;
 
   @override
+  Future<void> preload() async {
+    var t = _talkyHand;
+    // Tunggu sebentar jika module talky_hand.js masih dimuat browser
+    for (var i = 0; i < 16 && t == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      t = _talkyHand;
+    }
+    if (t == null) return;
+    await t.init(_modelAssetUrl.toJS, _poseModelAssetUrl.toJS).toDart;
+  }
+
+  @override
   Future<void> start({required bool depan}) async {
-    _ukuran = Size.zero;
     final t = _talkyHand;
     if (t == null) {
       throw StateError(
@@ -39,8 +52,26 @@ class _WebHandSource extends HandSource {
           .registerViewFactory(_viewType, (int id) => _talkyHand!.video);
       _terdaftar = true;
     }
-    await t.init('assets/assets/model/hand_landmarker.task'.toJS).toDart;
+    _ukuran = Size.zero;
+    await t.init(_modelAssetUrl.toJS, _poseModelAssetUrl.toJS).toDart;
     await t.start((depan ? 'user' : 'environment').toJS).toDart;
+  }
+
+  @override
+  Future<void> switchCamera({required bool depan}) async {
+    final t = _talkyHand;
+    if (t == null) {
+      throw StateError('Pustaka MediaPipe belum termuat.');
+    }
+    _ukuran = Size.zero;
+    await t.switchCamera((depan ? 'user' : 'environment').toJS).toDart;
+  }
+
+  @override
+  Future<void> setNumHands(int numHands) async {
+    final t = _talkyHand;
+    if (t == null) return;
+    await t.setNumHands(numHands.toJS).toDart;
   }
 
   @override
@@ -54,14 +85,12 @@ class _WebHandSource extends HandSource {
     if (_ukuran == Size.zero) {
       final t = _talkyHand;
       if (t != null) {
-        try {
-          final bagian = t.size().toDart.split('x');
-          if (bagian.length == 2) {
-            final w = double.tryParse(bagian[0]) ?? 0;
-            final h = double.tryParse(bagian[1]) ?? 0;
-            if (w > 0 && h > 0) _ukuran = Size(w, h);
-          }
-        } catch (_) {}
+        final bagian = t.size().toDart.split('x');
+        if (bagian.length == 2) {
+          final w = double.tryParse(bagian[0]) ?? 0;
+          final h = double.tryParse(bagian[1]) ?? 0;
+          if (w > 0 && h > 0) _ukuran = Size(w, h);
+        }
       }
     }
     return _ukuran;
@@ -74,67 +103,18 @@ class _WebHandSource extends HandSource {
   List<double>? detect() {
     final t = _talkyHand;
     if (t == null) return null;
-    try {
-      final s = t.detect().toDart;
-      if (s.isEmpty) return null;
-      final decoded = jsonDecode(s);
-      if (decoded is List) {
-        return decoded.map((e) => (e as num).toDouble()).toList();
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
+    final arr = t.detect();
+    if (arr == null) return null;
+    return arr.toDart;
   }
 
   @override
-  List<List<double>> detectMulti() {
+  List<double>? detectMulti() {
     final t = _talkyHand;
-    if (t == null) return const [];
-    try {
-      final s = t.detectMulti().toDart;
-      if (s.isEmpty) return const [];
-      final decoded = jsonDecode(s);
-      if (decoded is List) {
-        return decoded
-            .whereType<List>()
-            .map((hand) => hand.map((e) => (e as num).toDouble()).toList())
-            .toList();
-      }
-      return const [];
-    } catch (_) {
-      return super.detectMulti();
-    }
-  }
-
-  @override
-  List<HandSample> detectMultiWithHandedness() {
-    final t = _talkyHand;
-    if (t == null) return const [];
-    try {
-      final s = t.detectMultiMeta().toDart;
-      if (s.isEmpty) return const [];
-      final decoded = jsonDecode(s);
-      if (decoded is List) {
-        final out = <HandSample>[];
-        for (final item in decoded) {
-          if (item is Map) {
-            final l = item['l'];
-            final h = item['h'];
-            if (l is List) {
-              out.add(HandSample(
-                landmarks: l.map((e) => (e as num).toDouble()).toList(),
-                handedness: h is String ? h : null,
-              ));
-            }
-          }
-        }
-        return out;
-      }
-      return super.detectMultiWithHandedness();
-    } catch (_) {
-      return super.detectMultiWithHandedness();
-    }
+    if (t == null) return null;
+    final arr = t.detectMulti();
+    if (arr == null) return null;
+    return arr.toDart;
   }
 }
 

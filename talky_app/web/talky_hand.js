@@ -1,399 +1,467 @@
-import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { FilesetResolver, HandLandmarker, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
-
-// Canvas pemrosesan internal agar input ke MediaPipe AI selalu ringan (maks sisi terpanjang 480px).
-// Mencegah GPU/CPU HP kewalahan saat kamera belakang mengirim stream 1080p atau 4K.
-const procCanvas = document.createElement("canvas");
-const procCtx = procCanvas.getContext("2d", { willReadFrequently: false });
-const MAKS_DIMENSI_AI = 480;
-
-// Jeda minimal antar deteksi (ms). 80 ms = ~12.5 FPS deteksi, ringan di HP & sinkron dengan Dart 100ms.
-const JEDA_MIN_MS = 80;
 
 const video = document.createElement("video");
 video.autoplay = true;
 video.muted = true;
 video.playsInline = true;
-video.setAttribute("playsinline", "true");
 video.style.width = "100%";
 video.style.height = "100%";
-video.style.objectFit = "contain";
+video.style.objectFit = "cover";
+video.style.pointerEvents = "none";
 
+const outBuf = new Float32Array(63);
+// Layout multiBuf (135 float):
+// [0]      = jumlah tangan (0, 1, atau 2)
+// Untuk tangan h (0..1), offset = 1 + h * 64:
+//   [offset + 0]     = handedness mentah (1 = "Right", -1 = "Left", 0 = "?")
+//   [offset + 1..63] = 21 titik (x, y, z)
+// [129]    = 1.0 jika frame video baru, 0.0 jika cache frame video yang sama
+// [130..134] = meta bahu/hidung PoseLandmarker: [sh_cx, sh_cy, sh_w, nose_y, sh_tilt] (0 bila tidak terdeteksi)
+const multiBuf = new Float32Array(135);
+
+let visionCache = null;
+let cachedModelUrl = null;
+let cachedPoseModelUrl = null;
 let landmarker = null;
-let visionFileset = null;
-let modelAssetTerakhir = "";
+let poseLandmarker = null;
+let initPromise = null;
+let poseInitPromise = null;
+let lastPoseTs = 0;
 let stream = null;
-let delegatePakai = "";
-let sudahFallbackCpu = false;
-let errorBeruntun = 0;
-let idLoop = 0;
-let tokenMulai = 0;
-let tsTerakhir = 0;
-let waktuTerakhirProses = 0;
-let sedangProsesFrame = false;
-let handleJadwal = null;
-let tipeJadwal = "";
-let hasilJson = "";
-let hasilMultiJson = "";
-let hasilMultiMetaJson = "";
-let urutan = 0;
-let urutanDibaca = 0;
-const durasi = [];
-const stempel = [];
+let isSwitching = false;
+let isConfiguring = false;
+let lastVideoTime = -1;
+let lastDetectTs = 0;
+let hasLastResult = false;
+let hasLastMultiResult = false;
+const lastPoseMeta = new Float32Array(5);
+let hasLastPoseMeta = false;
+let poseFrameCounter = 0;
+let activeFacing = "user";
+let desiredNumHands = 1;
+let currentNumHands = 1;
 
-function jadwal(fungsi) {
-  if (video.requestVideoFrameCallback) {
-    tipeJadwal = "vfc";
-    handleJadwal = video.requestVideoFrameCallback((now) => {
-      handleJadwal = null;
-      fungsi(now);
-    });
-  } else {
-    tipeJadwal = "raf";
-    handleJadwal = requestAnimationFrame((now) => {
-      handleJadwal = null;
-      fungsi(now);
-    });
-  }
-}
-
-async function alihkanKeCpuJikaMacet() {
-  if (sudahFallbackCpu || !visionFileset || !modelAssetTerakhir) return;
-  sudahFallbackCpu = true;
-  console.warn("[Talky] Deteksi GPU bermasalah beruntun, beralih ke CPU (WASM)...");
-  try {
-    if (landmarker && landmarker.close) landmarker.close();
-  } catch (_) {}
-  try {
-    landmarker = await HandLandmarker.createFromOptions(visionFileset, {
-      baseOptions: { modelAssetPath: modelAssetTerakhir, delegate: "CPU" },
-      runningMode: "VIDEO",
-      numHands: 2,
-      minHandDetectionConfidence: 0.45,
-      minHandPresenceConfidence: 0.45,
-      minTrackingConfidence: 0.45,
-    });
-    delegatePakai = "CPU";
-    errorBeruntun = 0;
-    console.log("[Talky] MediaPipe berhasil beralih ke CPU (WASM)");
-  } catch (e) {
-    console.warn("[Talky] Gagal fallback ke CPU:", e);
-  }
-}
-
-function mulaiLoop() {
-  const id = ++idLoop;
-  const langkah = (sekarang) => {
-    if (id !== idLoop || !stream) return;
-    jadwal(langkah);
-
-    if (!landmarker || video.readyState < 2 || !video.videoWidth || sedangProsesFrame) return;
-    if (sekarang - waktuTerakhirProses < JEDA_MIN_MS) return;
-    waktuTerakhirProses = sekarang;
-    sedangProsesFrame = true;
-
-    try {
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      if (vw > 0 && vh > 0) {
-        let cw = vw;
-        let ch = vh;
-        if (vw > vh) {
-          if (vw > MAKS_DIMENSI_AI) {
-            cw = MAKS_DIMENSI_AI;
-            ch = Math.max(1, Math.round((vh / vw) * MAKS_DIMENSI_AI));
-          }
-        } else {
-          if (vh > MAKS_DIMENSI_AI) {
-            ch = MAKS_DIMENSI_AI;
-            cw = Math.max(1, Math.round((vw / vh) * MAKS_DIMENSI_AI));
-          }
-        }
-
-        if (procCanvas.width !== cw || procCanvas.height !== ch) {
-          procCanvas.width = cw;
-          procCanvas.height = ch;
-        }
-        procCtx.drawImage(video, 0, 0, cw, ch);
-
-        const t0 = performance.now();
-        let ts = Math.floor(t0);
-        if (ts <= tsTerakhir) ts = tsTerakhir + 1;
-        tsTerakhir = ts;
-
-        const r = landmarker.detectForVideo(procCanvas, ts);
-        errorBeruntun = 0;
-        if (r && r.landmarks && r.landmarks.length > 0) {
-          const multi = [];
-          const meta = [];
-          const hdList = r.handednesses || r.handedness || [];
-          for (let i = 0; i < r.landmarks.length; i++) {
-            const hand = r.landmarks[i];
-            const arr = [];
-            for (const l of hand) {
-              arr.push(l.x, l.y, l.z);
-            }
-            multi.push(arr);
-            const hdEntry = hdList[i];
-            const hd = (hdEntry && hdEntry[0] && hdEntry[0].categoryName)
-              ? hdEntry[0].categoryName
-              : null;
-            meta.push({ h: hd, l: arr });
-          }
-          hasilJson = JSON.stringify(multi[0]);
-          hasilMultiJson = JSON.stringify(multi);
-          hasilMultiMetaJson = JSON.stringify(meta);
-        } else {
-          hasilJson = "";
-          hasilMultiJson = "";
-          hasilMultiMetaJson = "";
-        }
-        urutan++;
-
-        const t1 = performance.now();
-        durasi.push(t1 - t0);
-        if (durasi.length > 15) durasi.shift();
-        stempel.push(t1);
-        while (stempel.length > 0 && t1 - stempel[0] > 1000) stempel.shift();
-      }
-    } catch (err) {
-      errorBeruntun++;
-      console.warn("[Talky] Kesalahan saat deteksi frame:", err);
-      if (errorBeruntun >= 5 && delegatePakai === "GPU") {
-        alihkanKeCpuJikaMacet();
-      }
-    } finally {
-      sedangProsesFrame = false;
-    }
+function buildVideoConstraints({ facing, deviceId, exactFacing = false }) {
+  const base = {
+    width: { ideal: 480, max: 640 },
+    height: { ideal: 360, max: 480 },
+    frameRate: { ideal: 30, max: 30 },
   };
-  jadwal(langkah);
+  if (deviceId) {
+    return { ...base, deviceId: { exact: deviceId } };
+  }
+  return {
+    ...base,
+    facingMode: exactFacing ? { exact: facing } : facing,
+  };
 }
 
-function hentikanTrack(mediaStream) {
-  if (!mediaStream) return;
+async function createLandmarkerInstance(modelUrl, numHands) {
+  if (!visionCache) {
+    visionCache = await FilesetResolver.forVisionTasks(WASM);
+  }
+  const buat = (delegate) =>
+    HandLandmarker.createFromOptions(visionCache, {
+      baseOptions: { modelAssetPath: modelUrl, delegate },
+      runningMode: "VIDEO",
+      numHands,
+      minHandDetectionConfidence: 0.72,
+      minHandPresenceConfidence: 0.72,
+      minTrackingConfidence: 0.65,
+    });
   try {
-    mediaStream.getTracks().forEach((t) => {
+    return await buat("GPU");
+  } catch (e) {
+    return await buat("CPU");
+  }
+}
+
+async function stopStreamCleanly() {
+  const hadStream = Boolean(stream);
+  if (stream) {
+    stream.getTracks().forEach((t) => {
       try {
-        t.enabled = false;
         t.stop();
       } catch (_) {}
     });
-  } catch (_) {}
-}
-
-function matikan() {
-  idLoop++;
-  sedangProsesFrame = false;
-  if (handleJadwal !== null) {
-    try {
-      if (tipeJadwal === "vfc" && video.cancelVideoFrameCallback) {
-        video.cancelVideoFrameCallback(handleJadwal);
-      } else {
-        cancelAnimationFrame(handleJadwal);
-      }
-    } catch (_) {}
-    handleJadwal = null;
-  }
-  if (stream) {
-    hentikanTrack(stream);
     stream = null;
   }
-  if (video.srcObject && video.srcObject !== stream) {
-    hentikanTrack(video.srcObject);
-  }
-  try {
-    video.pause();
-  } catch (_) {}
   video.srcObject = null;
-  hasilJson = "";
-  hasilMultiJson = "";
-  hasilMultiMetaJson = "";
+  lastVideoTime = -1;
+  hasLastResult = false;
+  hasLastMultiResult = false;
+  if (hadStream) {
+    // Beri jeda singkat agar driver kamera / Chrome Android melepas lock stream lama
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
 }
 
-async function bukaStreamKamera(facing) {
-  // 1. Mobile (Android/iOS): wajib pakai exact facingMode dulu agar benar-benar pindah ke kamera belakang
-  //    dan tidak memilih sensor depth/makro atau tetap di kamera depan.
-  const daftarPercobaan = [
-    {
-      video: {
-        facingMode: { exact: facing },
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-        frameRate: { ideal: 24, max: 30 },
-      },
-      audio: false,
-    },
-    {
-      video: { facingMode: { exact: facing } },
-      audio: false,
-    },
-  ];
-
-  // 2. Jika di laptop/perangkat multi-webcam yang tidak mendukung facingMode exact, cari via label device.
-  let targetDeviceId = null;
-  try {
-    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const videoDevices = devices.filter((d) => d.kind === "videoinput");
-      if (videoDevices.length > 1) {
-        const pola =
-          facing === "environment"
-            ? /back|rear|environment|belakang|world/i
-            : /front|user|depan|selfie/i;
-        const cocok = videoDevices.find((d) => pola.test(d.label || ""));
-        if (cocok) targetDeviceId = cocok.deviceId;
-      }
-    }
-  } catch (_) {}
-
-  if (targetDeviceId) {
-    daftarPercobaan.push({
-      video: {
-        deviceId: { exact: targetDeviceId },
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-      },
-      audio: false,
-    });
+async function listVideoInputs() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    return [];
   }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  return devices.filter((d) => d.kind === "videoinput");
+}
 
-  // 3. Fallback umum untuk laptop 1 kamera (rasio 4:3 penuh tanpa crop zoom)
-  daftarPercobaan.push(
-    {
-      video: {
-        facingMode: { ideal: facing },
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-      },
-      audio: false,
-    },
-    { video: { facingMode: { ideal: facing } }, audio: false },
-    { video: true, audio: false }
+async function openStream({ facing, deviceId = null, exactFacing = false }) {
+  const constraints = buildVideoConstraints({ facing, deviceId, exactFacing });
+  const newStream = await navigator.mediaDevices.getUserMedia({
+    video: constraints,
+    audio: false,
+  });
+  stream = newStream;
+  activeFacing = facing;
+  video.srcObject = stream;
+  video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
+  await video.play();
+  lastVideoTime = -1;
+  hasLastResult = false;
+  hasLastMultiResult = false;
+}
+
+function encodeHandedness(cat) {
+  if (cat === "Right") return 1.0;
+  if (cat === "Left") return -1.0;
+  return 0.0;
+}
+
+function canRunDetect() {
+  return (
+    Boolean(landmarker) &&
+    Boolean(stream) &&
+    !isSwitching &&
+    !isConfiguring &&
+    video.readyState >= 2 &&
+    video.videoWidth > 0 &&
+    video.videoHeight > 0
   );
+}
 
-  let errTerakhir = null;
-  for (const constraints of daftarPercobaan) {
+function nextMonotonicTs() {
+  const now = Math.round(performance.now());
+  const ts = now > lastDetectTs ? now : lastDetectTs + 1;
+  lastDetectTs = ts;
+  return ts;
+}
+
+async function createPoseLandmarkerInstance(poseModelUrl) {
+  if (!poseModelUrl) return null;
+  if (!visionCache) {
+    visionCache = await FilesetResolver.forVisionTasks(WASM);
+  }
+  const buat = (delegate) =>
+    PoseLandmarker.createFromOptions(visionCache, {
+      baseOptions: { modelAssetPath: poseModelUrl, delegate },
+      runningMode: "VIDEO",
+      numPoses: 1,
+    });
+  try {
+    return await buat("GPU");
+  } catch (_) {
     try {
-      return await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (err) {
-      errTerakhir = err;
-      // Jika izin kamera ditolak user, langsung hentikan tanpa retry
-      if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
-        throw err;
-      }
+      return await buat("CPU");
+    } catch (_) {
+      return null;
     }
   }
-  throw errTerakhir || new Error("Kamera tidak dapat dibuka.");
+}
+
+function nextMonotonicPoseTs() {
+  const now = Math.round(performance.now());
+  const ts = now > lastPoseTs ? now : lastPoseTs + 1;
+  lastPoseTs = ts;
+  return ts;
 }
 
 window.talkyHand = {
   video,
 
-  async init(modelUrl) {
-    if (landmarker) return true;
-    modelAssetTerakhir = modelUrl;
-    const pilihan = (new URLSearchParams(location.search).get("delegate") || "gpu").toUpperCase();
-    visionFileset = await FilesetResolver.forVisionTasks(WASM);
-    const buat = (delegate) =>
-      HandLandmarker.createFromOptions(visionFileset, {
-        baseOptions: { modelAssetPath: modelUrl, delegate },
-        runningMode: "VIDEO",
-        numHands: 2,
-        minHandDetectionConfidence: 0.45,
-        minHandPresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
-      });
-    try {
-      landmarker = await buat(pilihan);
-      delegatePakai = pilihan;
-      sudahFallbackCpu = pilihan === "CPU";
-      console.log("[Talky] MediaPipe aktif dengan akselerasi " + pilihan);
-    } catch (e) {
-      console.warn("[Talky] Gagal dengan delegate " + pilihan + ", beralih ke CPU:", e);
-      landmarker = await buat("CPU");
-      delegatePakai = "CPU";
-      sudahFallbackCpu = true;
-      console.log("[Talky] MediaPipe aktif dengan CPU (WASM)");
+  async init(modelUrl, poseModelUrl = null) {
+    cachedModelUrl = modelUrl;
+    if (poseModelUrl) {
+      cachedPoseModelUrl = poseModelUrl;
+    }
+    if (cachedPoseModelUrl && !poseLandmarker && !poseInitPromise) {
+      poseInitPromise = createPoseLandmarkerInstance(cachedPoseModelUrl)
+        .then((inst) => {
+          poseLandmarker = inst;
+          return inst;
+        })
+        .catch(() => {
+          poseInitPromise = null;
+          return null;
+        });
+    }
+    if (landmarker) {
+      if (currentNumHands !== desiredNumHands) {
+        await this.setNumHands(desiredNumHands);
+      }
+      return true;
+    }
+    if (initPromise) {
+      await initPromise;
+      if (currentNumHands !== desiredNumHands) {
+        await this.setNumHands(desiredNumHands);
+      }
+      return true;
+    }
+    initPromise = (async () => {
+      try {
+        const target = desiredNumHands;
+        landmarker = await createLandmarkerInstance(modelUrl, target);
+        currentNumHands = target;
+        return true;
+      } catch (e) {
+        initPromise = null;
+        throw e;
+      }
+    })();
+    await initPromise;
+    if (currentNumHands !== desiredNumHands) {
+      await this.setNumHands(desiredNumHands);
     }
     return true;
+  },
+
+  async setNumHands(numHands) {
+    const target = numHands >= 2 ? 2 : 1;
+    desiredNumHands = target;
+    if (!landmarker) {
+      if (initPromise) {
+        await initPromise;
+      } else {
+        return true;
+      }
+    }
+    if (currentNumHands === target) return true;
+    isConfiguring = true;
+    try {
+      if (typeof landmarker.setOptions === "function") {
+        try {
+          await landmarker.setOptions({ numHands: target });
+          currentNumHands = target;
+          lastVideoTime = -1;
+          hasLastResult = false;
+          hasLastMultiResult = false;
+          return true;
+        } catch (_) {}
+      }
+      if (cachedModelUrl) {
+        const old = landmarker;
+        landmarker = await createLandmarkerInstance(cachedModelUrl, target);
+        currentNumHands = target;
+        lastVideoTime = -1;
+        hasLastResult = false;
+        hasLastMultiResult = false;
+        try {
+          old?.close?.();
+        } catch (_) {}
+      }
+      return true;
+    } finally {
+      isConfiguring = false;
+    }
   },
 
   async start(facing) {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Browser memblokir akses kamera. Pastikan halaman dibuka lewat HTTPS atau localhost.");
+    if (isSwitching) {
+      throw new Error("Kamera sedang diproses.");
     }
-    const token = ++tokenMulai;
-    matikan();
-    // Beri jeda 250ms agar driver kamera HP (Camera2 HAL) melepaskan resource kamera sebelumnya dengan bersih
-    await new Promise((r) => setTimeout(r, 250));
-    if (token !== tokenMulai) return false;
-
-    const baru = await bukaStreamKamera(facing);
-
-    if (token !== tokenMulai) {
-      hentikanTrack(baru);
-      return false;
+    isSwitching = true;
+    try {
+      await stopStreamCleanly();
+      await openStream({ facing });
+      return true;
+    } finally {
+      isSwitching = false;
     }
+  },
 
-    stream = baru;
-    video.srcObject = baru;
-    video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
-    await video.play();
+  async switchCamera(facing) {
+    if (isSwitching) {
+      throw new Error("Sedang mengganti kamera.");
+    }
+    isSwitching = true;
+    const prevTrack = stream ? stream.getVideoTracks()[0] : null;
+    const prevDeviceId = prevTrack?.getSettings?.()?.deviceId || null;
+    const prevFacing = activeFacing;
 
-    hasilJson = "";
-    hasilMultiJson = "";
-    hasilMultiMetaJson = "";
-    urutan = 0;
-    urutanDibaca = 0;
-    errorBeruntun = 0;
-    durasi.length = 0;
-    stempel.length = 0;
-    waktuTerakhirProses = 0;
-    sedangProsesFrame = false;
-    mulaiLoop();
-    return true;
+    try {
+      const cameras = await listVideoInputs();
+      if (cameras.length === 1) {
+        throw new Error("Perangkat hanya memiliki 1 kamera.");
+      }
+
+      await stopStreamCleanly();
+
+      let switched = false;
+      try {
+        await openStream({ facing, exactFacing: true });
+        switched = true;
+      } catch (_) {
+        const other = cameras.find(
+          (c) => c.deviceId && c.deviceId !== prevDeviceId
+        );
+        if (other) {
+          await openStream({ facing, deviceId: other.deviceId });
+          switched = true;
+        }
+      }
+
+      if (!switched) {
+        throw new Error("Kamera tujuan tidak tersedia.");
+      }
+      return true;
+    } catch (err) {
+      if (!stream) {
+        try {
+          await openStream({ facing: prevFacing, deviceId: prevDeviceId });
+        } catch (_) {}
+      }
+      throw err;
+    } finally {
+      isSwitching = false;
+    }
   },
 
   stop() {
-    tokenMulai++;
-    matikan();
+    if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch (_) {}
+      });
+      stream = null;
+    }
+    video.srcObject = null;
+    lastVideoTime = -1;
+    hasLastResult = false;
+    hasLastMultiResult = false;
+    hasLastPoseMeta = false;
+    poseFrameCounter = 0;
+    lastPoseMeta.fill(0);
   },
 
-  // Fungsi resmi yang dipanggil oleh Dart: mengembalikan JSON 63 float koordinat tangan
   detect() {
-    return hasilJson;
+    if (!canRunDetect()) return null;
+    if (video.currentTime === lastVideoTime) {
+      return hasLastResult ? outBuf : null;
+    }
+    lastVideoTime = video.currentTime;
+
+    try {
+      const r = landmarker.detectForVideo(video, nextMonotonicTs());
+      if (r && r.landmarks && r.landmarks.length > 0 && r.landmarks[0].length >= 21) {
+        const lm = r.landmarks[0];
+        for (let i = 0; i < 21; i++) {
+          const p = lm[i];
+          const base = i * 3;
+          outBuf[base] = p.x;
+          outBuf[base + 1] = p.y;
+          outBuf[base + 2] = p.z;
+        }
+        hasLastResult = true;
+        return outBuf;
+      }
+    } catch (_) {
+      // Abaikan error transien saat start/switch stream
+    }
+    hasLastResult = false;
+    return null;
   },
 
   detectMulti() {
-    return hasilMultiJson;
+    if (!canRunDetect()) return null;
+    if (video.currentTime === lastVideoTime) {
+      if (!hasLastMultiResult) return null;
+      multiBuf[129] = 0.0;
+      return multiBuf;
+    }
+    lastVideoTime = video.currentTime;
+
+    try {
+      const r = landmarker.detectForVideo(video, nextMonotonicTs());
+      if (r && r.landmarks && r.landmarks.length > 0) {
+        const handedList = r.handednesses || r.handedness || [];
+        const count = Math.min(2, r.landmarks.length);
+        let validCount = 0;
+        for (let h = 0; h < count; h++) {
+          const lm = r.landmarks[h];
+          if (!lm || lm.length < 21) continue;
+          const handScore = handedList[h]?.[0]?.score ?? 1.0;
+          if (handScore < 0.70) continue;
+          const span = Math.hypot(lm[9].x - lm[0].x, lm[9].y - lm[0].y);
+          if (span < 0.045) continue;
+          const offset = 1 + validCount * 64;
+          const cat = handedList[h]?.[0]?.categoryName;
+          multiBuf[offset] = encodeHandedness(cat);
+          for (let i = 0; i < 21; i++) {
+            const p = lm[i];
+            const base = offset + 1 + i * 3;
+            multiBuf[base] = p.x;
+            multiBuf[base + 1] = p.y;
+            multiBuf[base + 2] = p.z;
+          }
+          validCount++;
+        }
+        if (validCount > 0) {
+          multiBuf[0] = validCount;
+          multiBuf[129] = 1.0;
+          multiBuf[130] = 0.0;
+          multiBuf[131] = 0.0;
+          multiBuf[132] = 0.0;
+          multiBuf[133] = 0.0;
+          multiBuf[134] = 0.0;
+          if (poseLandmarker) {
+            const shouldRunPose = !hasLastPoseMeta || (poseFrameCounter % 2 === 0);
+            poseFrameCounter++;
+            if (shouldRunPose) {
+              try {
+                const pr = poseLandmarker.detectForVideo(video, nextMonotonicPoseTs());
+                const plm = pr?.landmarks?.[0];
+                if (plm && plm.length > 12) {
+                  const p0 = plm[0];
+                  const p11 = plm[11];
+                  const p12 = plm[12];
+                  const dx = p11.x - p12.x;
+                  const dy = p11.y - p12.y;
+                  const shW = Math.hypot(dx, dy);
+                  if (shW > 1e-6) {
+                    lastPoseMeta[0] = 0.5 * (p11.x + p12.x);
+                    lastPoseMeta[1] = 0.5 * (p11.y + p12.y);
+                    lastPoseMeta[2] = shW;
+                    lastPoseMeta[3] = p0.y;
+                    lastPoseMeta[4] = p12.y - p11.y;
+                    hasLastPoseMeta = true;
+                  }
+                }
+              } catch (_) {
+                // Pose opsional: abaikan error transien
+              }
+            }
+            if (hasLastPoseMeta) {
+              multiBuf[130] = lastPoseMeta[0];
+              multiBuf[131] = lastPoseMeta[1];
+              multiBuf[132] = lastPoseMeta[2];
+              multiBuf[133] = lastPoseMeta[3];
+              multiBuf[134] = lastPoseMeta[4];
+            }
+          }
+          hasLastMultiResult = true;
+          return multiBuf;
+        }
+      }
+    } catch (_) {
+      // Abaikan error transien saat start/switch stream
+    }
+    hasLastMultiResult = false;
+    return null;
   },
 
-  detectMultiMeta() {
-    return hasilMultiMetaJson;
-  },
-
-  // Kompatibilitas jika dipanggil dengan nama ambil()
-  ambil() {
-    if (urutan === urutanDibaca) return "";
-    urutanDibaca = urutan;
-    return hasilJson;
-  },
-
-  // Resolusi frame video kamera
   size() {
-    if (!video.videoWidth || !video.videoHeight) return "";
     return video.videoWidth + "x" + video.videoHeight;
-  },
-
-  info() {
-    if (durasi.length === 0) return "";
-    const rata = durasi.reduce((a, b) => a + b, 0) / durasi.length;
-    const t = stream && stream.getVideoTracks()[0];
-    const nama = t ? (t.label || "").slice(0, 26) : "";
-    const hadap = t && t.getSettings && t.getSettings().facingMode ? t.getSettings().facingMode : "";
-    return stempel.length + " fps | " + Math.round(rata) + " ms | " + delegatePakai + "\n" +
-      video.videoWidth + "x" + video.videoHeight +
-      (hadap ? " | " + hadap : "") + (nama ? " | " + nama : "");
   },
 };
