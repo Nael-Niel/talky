@@ -112,7 +112,7 @@ class _GuideScreenState extends State<GuideScreen> {
     final gerak = isKata || _gerak.contains(item);
     final namaTampil = isKata ? item.replaceAll('_', ' ') : 'Huruf $item';
     final badgeLabel = isKata
-        ? (item == 'KAMU' ? 'Kata Sapaan (Panduan)' : 'Kata Sapaan (1D-CNN)')
+        ? 'Kata Sapaan (1D-CNN)'
         : (gerak ? 'Gerak' : 'Statis');
     showModalBottomSheet(
       context: context,
@@ -165,9 +165,7 @@ class _GuideScreenState extends State<GuideScreen> {
                 const SizedBox(height: 8),
                 Text(
                   isKata
-                      ? (item == 'KAMU'
-                          ? 'Peragaan kata sapaan BISINDO (referensi panduan visual).'
-                          : 'Peragakan gerakan selama ~1 detik di depan kamera (1 atau 2 tangan) pada halaman Terjemah.')
+                      ? 'Peragakan gerakan selama ~1 detik di depan kamera (1 atau 2 tangan) pada halaman Terjemah.'
                       : 'Huruf ini berupa gerakan dinamis dan langsung dikenali secara real-time saat gerakan selesai diperagakan.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(
