@@ -18,13 +18,25 @@ import '../sibi_pipeline.dart';
 enum _ModeUi { otomatis, huruf, kata }
 
 class TranslateScreen extends StatefulWidget {
-  const TranslateScreen({super.key});
+  final bool isTabActive;
+  @visibleForTesting
+  final HandSource? handSourceOverride;
+  @visibleForTesting
+  final bool skipModelInitForTest;
+
+  const TranslateScreen({
+    super.key,
+    this.isTabActive = true,
+    this.handSourceOverride,
+    this.skipModelInitForTest = false,
+  });
 
   @override
   State<TranslateScreen> createState() => _TranslateScreenState();
 }
 
-class _TranslateScreenState extends State<TranslateScreen> {
+class _TranslateScreenState extends State<TranslateScreen>
+    with WidgetsBindingObserver {
   // Sementara untuk pengujian pencahayaan Bab 4 di HP Android.
   // Ubah ke false jika pengujian selesai agar tampilan kembali bersih.
   static const bool tampilkanSensorLux = true;
@@ -81,7 +93,9 @@ class _TranslateScreenState extends State<TranslateScreen> {
     onResetDynamicJz: _jzDetector.reset,
     isDynamicPoseActive: () => _jzDetector.isTrailPoseActive,
   );
-  final HandSource _source = createHandSource();
+  late final HandSource _source =
+      widget.handSourceOverride ?? createHandSource();
+  Future<void>? _stopFuture;
   final ScrollController _hasilScroll = ScrollController();
 
   final ValueNotifier<LiveStatusData> _liveData =
@@ -109,8 +123,43 @@ class _TranslateScreenState extends State<TranslateScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _mulaiSensorLux();
-    unawaited(_preloadModelAwal());
+    if (!widget.isTabActive) {
+      _luxSub?.pause();
+    }
+    if (!widget.skipModelInitForTest) {
+      unawaited(_preloadModelAwal());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TranslateScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isTabActive && !widget.isTabActive) {
+      _luxSub?.pause();
+      if (_aktif || _memulai || _sedangGantiKamera) {
+        unawaited(_berhenti());
+      } else {
+        _sesiLoop++;
+        _resetPengenalan();
+        tanganTerdeteksi.value = false;
+        _liveData.value = LiveStatusData.idle;
+      }
+    } else if (!oldWidget.isTabActive && widget.isTabActive) {
+      _luxSub?.resume();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_aktif || _memulai || _sedangGantiKamera) {
+        unawaited(_berhenti());
+      }
+    }
   }
 
   void _mulaiSensorLux() {
@@ -158,6 +207,7 @@ class _TranslateScreenState extends State<TranslateScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _sesiLoop++;
     _luxSub?.cancel();
     _source.stop();
@@ -200,19 +250,25 @@ class _TranslateScreenState extends State<TranslateScreen> {
   }
 
   Future<void> _mulai() async {
-    if (_memulai || _aktif) return;
+    if (!widget.isTabActive || _memulai || _aktif) return;
     setState(() {
       _memulai = true;
       _pesanError = null;
     });
     try {
-      await Future.wait([
-        if (!_classifier.isReady) _classifier.init(),
-        if (!_kataClassifier.isReady) _kataClassifier.init(),
-      ]);
+      if (!widget.skipModelInitForTest) {
+        await Future.wait([
+          if (!_classifier.isReady) _classifier.init(),
+          if (!_kataClassifier.isReady) _kataClassifier.init(),
+        ]);
+      }
+      if (_stopFuture != null) {
+        await _stopFuture;
+      }
+      if (!mounted || !widget.isTabActive) return;
       await _source.setNumHands(2);
       await _source.start(depan: _depan);
-      if (!mounted) {
+      if (!mounted || !widget.isTabActive) {
         await _source.stop();
         return;
       }
@@ -236,17 +292,32 @@ class _TranslateScreenState extends State<TranslateScreen> {
 
   Future<void> _berhenti() async {
     _sesiLoop++;
-    await _source.stop();
     _resetPengenalan();
     tanganTerdeteksi.value = false;
     _liveData.value = LiveStatusData.idle;
-    if (mounted) {
+    if (mounted && _aktif) {
       setState(() => _aktif = false);
+    } else {
+      _aktif = false;
+    }
+    final pendingStop = _stopFuture;
+    if (pendingStop != null) {
+      await pendingStop;
+      return;
+    }
+    final f = _source.stop();
+    _stopFuture = f;
+    try {
+      await f;
+    } finally {
+      if (identical(_stopFuture, f)) {
+        _stopFuture = null;
+      }
     }
   }
 
   Future<void> _gantiKamera() async {
-    if (!_aktif) {
+    if (!widget.isTabActive || !_aktif) {
       _info('Nyalakan kamera dulu');
       return;
     }
@@ -259,7 +330,10 @@ class _TranslateScreenState extends State<TranslateScreen> {
     _sesiLoop++;
     try {
       await _source.switchCamera(depan: targetDepan);
-      if (!mounted) return;
+      if (!mounted || !widget.isTabActive) {
+        await _source.stop();
+        return;
+      }
       _depan = targetDepan;
       _jzDetector.flipX = targetDepan;
       _resetPengenalan();
@@ -273,7 +347,7 @@ class _TranslateScreenState extends State<TranslateScreen> {
     } finally {
       if (mounted) {
         setState(() => _sedangGantiKamera = false);
-        if (_aktif) _jadwalkanProses();
+        if (widget.isTabActive && _aktif) _jadwalkanProses();
       }
     }
   }
@@ -281,11 +355,19 @@ class _TranslateScreenState extends State<TranslateScreen> {
   void _jadwalkanProses() {
     final sesi = _sesiLoop;
     Future.delayed(_jedaDeteksi, () {
-      if (!mounted || !_aktif || _sedangGantiKamera || sesi != _sesiLoop) {
+      if (!mounted ||
+          !widget.isTabActive ||
+          !_aktif ||
+          _sedangGantiKamera ||
+          sesi != _sesiLoop) {
         return;
       }
       _proses();
-      if (mounted && _aktif && !_sedangGantiKamera && sesi == _sesiLoop) {
+      if (mounted &&
+          widget.isTabActive &&
+          _aktif &&
+          !_sedangGantiKamera &&
+          sesi == _sesiLoop) {
         _jadwalkanProses();
       }
     });
@@ -326,7 +408,7 @@ class _TranslateScreenState extends State<TranslateScreen> {
   }
 
   void _proses() {
-    if (!_aktif || _sedangGantiKamera || _sedangProses) {
+    if (!widget.isTabActive || !_aktif || _sedangGantiKamera || _sedangProses) {
       return;
     }
     _sedangProses = true;

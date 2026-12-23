@@ -48,7 +48,11 @@ class _AppShellState extends State<AppShell> {
       ),
       body: IndexedStack(
         index: _index,
-        children: const [GuideScreen(), TranslateScreen(), HistoryScreen()],
+        children: [
+          const GuideScreen(),
+          TranslateScreen(isTabActive: _index == 1),
+          const HistoryScreen(),
+        ],
       ),
       bottomNavigationBar: _ModernNavBar(
         currentIndex: _index,

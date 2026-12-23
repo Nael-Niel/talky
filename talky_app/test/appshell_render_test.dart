@@ -1,8 +1,63 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:talky_app/hand_source.dart';
 import 'package:talky_app/main.dart';
+import 'package:talky_app/screens/translate_screen.dart';
+
+class _FakeHandSource extends HandSource {
+  int startCalls = 0;
+  int stopCalls = 0;
+  int detectMultiCalls = 0;
+
+  @override
+  Future<void> preload() async {}
+
+  @override
+  Future<void> start({required bool depan}) async {
+    startCalls++;
+  }
+
+  @override
+  Future<void> switchCamera({required bool depan}) async {}
+
+  @override
+  Future<void> setNumHands(int numHands) async {}
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  @override
+  Size get videoSize => const Size(480, 360);
+
+  @override
+  Widget buildPreview() => const SizedBox.shrink();
+
+  @override
+  List<double>? detect() => null;
+
+  @override
+  List<double>? detectMulti() {
+    detectMultiCalls++;
+    return null;
+  }
+}
 
 void main() {
+  const lightSensorChannel = MethodChannel('talky/light_sensor');
+
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(lightSensorChannel, (call) async => null);
+  });
+
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(lightSensorChannel, null);
+  });
+
   testWidgets('AppShell & TranslateScreen render cleanly at 360x800', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(360, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -77,5 +132,86 @@ void main() {
     await tester.tap(find.byIcon(Icons.photo_camera_outlined));
     await tester.pumpAndSettle();
     expect(find.text('Terjemah'), findsOneWidget);
+  });
+
+  testWidgets(
+      'TranslateScreen stops camera and detection loop when tab becomes inactive',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final fake = _FakeHandSource();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TranslateScreen(
+            isTabActive: true,
+            handSourceOverride: fake,
+            skipModelInitForTest: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Mulai kamera'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.startCalls, 1);
+    expect(find.text('Mulai kamera'), findsNothing);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TranslateScreen(
+            isTabActive: false,
+            handSourceOverride: fake,
+            skipModelInitForTest: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.stopCalls, greaterThanOrEqualTo(1));
+    expect(find.text('Mulai kamera'), findsOneWidget);
+
+    final callsAfterStop = fake.detectMultiCalls;
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.detectMultiCalls, callsAfterStop);
+  });
+
+  testWidgets(
+      'TranslateScreen stops camera when app goes to background (paused)',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(() {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+
+    final fake = _FakeHandSource();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TranslateScreen(
+            isTabActive: true,
+            handSourceOverride: fake,
+            skipModelInitForTest: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Mulai kamera'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.startCalls, 1);
+    expect(find.text('Mulai kamera'), findsNothing);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.stopCalls, greaterThanOrEqualTo(1));
+    expect(find.text('Mulai kamera'), findsOneWidget);
   });
 }
