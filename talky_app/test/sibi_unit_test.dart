@@ -502,7 +502,7 @@ void main() {
       expect(seqPose[1][133], lessThan(-0.10));
     });
 
-    test('KataClassifier memuat kata_weights.json (19 kelas, 138 fitur + inputBn) dan menjalankan inferensi 1D-CNN', () async {
+    test('KataClassifier memuat kata_weights.json (20 kelas, 138 fitur + inputBn) dan menjalankan inferensi 1D-CNN', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final kataClassifier = KataClassifier();
       await kataClassifier.init();
@@ -510,10 +510,10 @@ void main() {
       expect(kataClassifier.isReady, isTrue);
       expect(kataClassifier.sequenceLength, equals(30));
       expect(kataClassifier.numFeatures, equals(138));
-      expect(kataClassifier.labels.length, equals(19));
+      expect(kataClassifier.labels.length, equals(20));
       expect(
         kataClassifier.labels,
-        containsAll(['APA', 'HALO', 'MAAF', 'SELAMAT', 'TERIMA_KASIH', 'TULI']),
+        containsAll(['APA', 'HALO', 'KAMU', 'MAAF', 'SELAMAT', 'TERIMA_KASIH', 'TULI']),
       );
       for (final removed in const [
         'AIR',
@@ -2173,6 +2173,306 @@ void main() {
       rTrigger = detector.update(poseR(midTipX: 0.50, midTipY: 0.34), w, h, nowSec: t);
       expect(rTrigger, equals('R'));
       expect(detector.current(nowSec: t), equals('R'));
+    });
+
+    test('KataClassifier.predict mengembalikan normalizedEntropy valid [0.0, 1.0]', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final kataClassifier = KataClassifier();
+      await kataClassifier.init();
+
+      final seq = List.generate(
+        30,
+        (t) => List.generate(138, (c) => (t + c) * 0.001),
+      );
+      final pred = kataClassifier.predict(seq);
+      expect(pred, isNotNull);
+      expect(pred!.normalizedEntropy, isNotNull);
+      expect(pred.normalizedEntropy!, inInclusiveRange(0.0, 1.0));
+    });
+
+    test('Signing Zone ROI menolak tangan istirahat di bawah/tepi layar dan memproses tangan di zona aktif', () {
+      List<Landmark3D> makeHandAt(double cx, double cy) {
+        return List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 3) * 0.005, y: cy - (i ~/ 3) * 0.005, z: 0.0),
+        );
+      }
+
+      var kataCalls = 0;
+      final router = HybridTranslationRouter(
+        config: const HybridRouterConfig(
+          enableSigningZoneRoi: true,
+          roiMinX: 0.05,
+          roiMaxX: 0.95,
+          roiMinY: 0.04,
+          roiMaxY: 0.88,
+          kataMinFrames: 6,
+          kataDirectMinWindowRawMotion: 0.05,
+        ),
+        initialMode: DetectionMode.kata,
+        predictStaticMulti: (_, {required handCount}) => null,
+        predictKata: (_) {
+          kataCalls++;
+          return PredictionResult(
+            letter: 'HALO',
+            confidence: 0.92,
+            classIndex: 0,
+            top3: const [MapEntry('HALO', 0.92), MapEntry('SAYA', 0.04)],
+            normalizedEntropy: 0.15,
+          );
+        },
+        processDynamicJz: ({
+          required rawLandmarks,
+          modelLandmarks,
+          required frameWidth,
+          required frameHeight,
+          nowSec,
+        }) =>
+            null,
+      );
+
+      // Tangan di bawah layar (y > 0.88) -> dianggap tidak ada tangan
+      final lowHand = makeHandAt(0.5, 0.95);
+      final lowStep = router.processFrame(
+        hands: [
+          HybridHandInput(
+            rawLandmarks: lowHand,
+            modelLandmarks: lowHand,
+            modelHandedness: 'Right',
+          ),
+        ],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1000,
+      );
+      expect(lowStep.liveStatus.hasHand, isFalse);
+      expect(kataCalls, 0);
+
+      // Tangan di tepi kiri (x < 0.05) -> dianggap tidak ada tangan
+      final edgeHand = makeHandAt(0.02, 0.50);
+      final edgeStep = router.processFrame(
+        hands: [
+          HybridHandInput(
+            rawLandmarks: edgeHand,
+            modelLandmarks: edgeHand,
+            modelHandedness: 'Right',
+          ),
+        ],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1040,
+      );
+      expect(edgeStep.liveStatus.hasHand, isFalse);
+      expect(kataCalls, 0);
+
+      // Tangan masuk zona aktif tengah layar -> diproses
+      final centerHand = makeHandAt(0.50, 0.55);
+      final centerStep = router.processFrame(
+        hands: [
+          HybridHandInput(
+            rawLandmarks: centerHand,
+            modelLandmarks: centerHand,
+            modelHandedness: 'Right',
+          ),
+        ],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1080,
+      );
+      expect(centerStep.liveStatus.hasHand, isTrue);
+    });
+
+    test('Filter ketat Mode Kata menolak gerakan kecil, confidence/margin rendah, dan entropi tinggi', () {
+      PredictionResult? currentPred;
+      List<Landmark3D> makeHandAt(double cx, double cy) {
+        return List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 4) * 0.01, y: cy - (i ~/ 4) * 0.01, z: 0.0),
+        );
+      }
+
+      HybridTranslationRouter makeRouter() => HybridTranslationRouter(
+            config: const HybridRouterConfig(
+              enableSigningZoneRoi: true,
+              kataMinFrames: 8,
+              kataJendelaSuara: 2,
+              kataMinSuara: 2,
+              kataDirectMinWindowRawMotion: 0.16,
+              kataDirectMinMovingFrames: 5,
+              kataDirectConf: 0.84,
+              kataDirectMinMargin: 0.30,
+              kataMaxEntropy: 0.42,
+            ),
+            initialMode: DetectionMode.kata,
+            predictStaticMulti: (_, {required handCount}) => null,
+            predictKata: (_) => currentPred,
+            processDynamicJz: ({
+              required rawLandmarks,
+              modelLandmarks,
+              required frameWidth,
+              required frameHeight,
+              nowSec,
+            }) =>
+                null,
+          );
+
+      // 1. Gerakan kecil (total motion < 0.16) tidak boleh commit meski prediksi yakin
+      final rSmall = makeRouter();
+      currentPred = PredictionResult(
+        letter: 'HALO',
+        confidence: 0.96,
+        classIndex: 0,
+        top3: const [MapEntry('HALO', 0.96), MapEntry('SAYA', 0.02)],
+        normalizedEntropy: 0.10,
+      );
+      for (int i = 0; i < 12; i++) {
+        final lm = makeHandAt(0.50 + i * 0.008, 0.50);
+        final s = rSmall.processFrame(
+          hands: [
+            HybridHandInput(
+              rawLandmarks: lm,
+              modelLandmarks: lm,
+              modelHandedness: 'Right',
+            ),
+          ],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 1000 + i * 40,
+        );
+        expect(s.commit, isNull);
+      }
+
+      // 2. Gerakan kuat tapi confidence di bawah 0.84 -> ditolak
+      final rLowConf = makeRouter();
+      currentPred = PredictionResult(
+        letter: 'HALO',
+        confidence: 0.80,
+        classIndex: 0,
+        top3: const [MapEntry('HALO', 0.80), MapEntry('SAYA', 0.10)],
+        normalizedEntropy: 0.25,
+      );
+      for (int i = 0; i < 12; i++) {
+        final lm = makeHandAt(0.30 + i * 0.03, 0.50);
+        final s = rLowConf.processFrame(
+          hands: [
+            HybridHandInput(
+              rawLandmarks: lm,
+              modelLandmarks: lm,
+              modelHandedness: 'Right',
+            ),
+          ],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 2000 + i * 40,
+        );
+        expect(s.commit, isNull);
+      }
+
+      // 3. Gerakan kuat + confidence & margin tinggi tapi entropi > 0.42 -> ditolak & badge null
+      final rHighEnt = makeRouter();
+      currentPred = PredictionResult(
+        letter: 'HALO',
+        confidence: 0.90,
+        classIndex: 0,
+        top3: const [MapEntry('HALO', 0.90), MapEntry('SAYA', 0.02)],
+        normalizedEntropy: 0.65,
+      );
+      for (int i = 0; i < 12; i++) {
+        final lm = makeHandAt(0.30 + i * 0.03, 0.50);
+        final s = rHighEnt.processFrame(
+          hands: [
+            HybridHandInput(
+              rawLandmarks: lm,
+              modelLandmarks: lm,
+              modelHandedness: 'Right',
+            ),
+          ],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 3000 + i * 40,
+        );
+        expect(s.commit, isNull);
+        expect(s.liveStatus.label, isNull);
+      }
+    });
+
+    test('Kelas negatif BUKAN_ISYARAT / NONE / IDLE tidak pernah ditulis ke hasil teks maupun tampil di badge live', () {
+      List<Landmark3D> makeHandAt(double cx, double cy) {
+        return List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 4) * 0.01, y: cy - (i ~/ 4) * 0.01, z: 0.0),
+        );
+      }
+
+      for (final negLabel in const ['BUKAN_ISYARAT', 'NONE', 'IDLE']) {
+        final router = HybridTranslationRouter(
+          config: const HybridRouterConfig(
+            kataMinFrames: 8,
+            kataJendelaSuara: 2,
+            kataMinSuara: 2,
+            kataDirectMinWindowRawMotion: 0.12,
+            kataDirectMinMovingFrames: 4,
+            kataDirectConf: 0.80,
+            kataDirectMinMargin: 0.25,
+            kataMaxEntropy: 0.50,
+          ),
+          initialMode: DetectionMode.kata,
+          predictStaticMulti: (_, {required handCount}) => null,
+          predictKata: (_) => PredictionResult(
+            letter: negLabel,
+            confidence: 0.98,
+            classIndex: 0,
+            top3: [MapEntry(negLabel, 0.98), const MapEntry('HALO', 0.01)],
+            normalizedEntropy: 0.05,
+          ),
+          processDynamicJz: ({
+            required rawLandmarks,
+            modelLandmarks,
+            required frameWidth,
+            required frameHeight,
+            nowSec,
+          }) =>
+              null,
+        );
+
+        var t = 1000;
+        for (int i = 0; i < 14; i++) {
+          final lm = makeHandAt(0.30 + i * 0.03, 0.50);
+          final step = router.processFrame(
+            hands: [
+              HybridHandInput(
+                rawLandmarks: lm,
+                modelLandmarks: lm,
+                modelHandedness: 'Right',
+              ),
+            ],
+            isNewFrame: true,
+            frameWidth: 480,
+            frameHeight: 360,
+            nowMs: t,
+          );
+          expect(step.commit, isNull);
+          expect(step.liveStatus.label, isNull);
+          t += 40;
+        }
+
+        // Keluar layar (uji jalur hand-exit flush) tetap tidak boleh commit kelas negatif
+        final exitStep = router.processFrame(
+          hands: const [],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: t + 100,
+        );
+        expect(exitStep.commit, isNull);
+        expect(router.composer.text, isEmpty);
+      }
     });
   });
 }

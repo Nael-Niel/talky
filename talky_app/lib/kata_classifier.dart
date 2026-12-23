@@ -46,7 +46,7 @@ class _DenseLayer {
   });
 }
 
-/// 1D-CNN untuk Mode Kata BISINDO (19 kelas, input [30, 138]):
+/// 1D-CNN untuk Mode Kata BISINDO (20 kelas, input [30, 138]):
 /// - Di Android/iOS memakai `tflite_flutter` (`assets/model/talky_kata_1dcnn.tflite` + `labels_kata.txt`).
 /// - Di Chrome Web / unit test memakai bobot JSON pure Dart (`assets/model/kata_weights.json`)
 ///   lengkap dengan `inputBnScale`/`inputBnOffset`.
@@ -184,6 +184,22 @@ class KataClassifier {
     }).toList();
   }
 
+  static double _computeNormalizedEntropy(List<double> probs) {
+    if (probs.length <= 1) return 0.0;
+    var h = 0.0;
+    for (final p in probs) {
+      if (p > 1e-12) {
+        h -= p * log(p);
+      }
+    }
+    final denom = log(probs.length);
+    if (denom <= 0.0) return 0.0;
+    final norm = h / denom;
+    if (norm < 0.0) return 0.0;
+    if (norm > 1.0) return 1.0;
+    return norm;
+  }
+
   /// Menjalankan inferensi pada sekuens [sequenceLength] x [numFeatures].
   PredictionResult? predict(List<List<double>> sequence) {
     if (!isReady || sequence.length != _sequenceLength) return null;
@@ -202,6 +218,7 @@ class KataClassifier {
         confidence: probs[best],
         classIndex: best,
         top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
+        normalizedEntropy: _computeNormalizedEntropy(probs),
       );
     }
 
@@ -339,6 +356,7 @@ class KataClassifier {
       confidence: probs[best],
       classIndex: best,
       top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
+      normalizedEntropy: _computeNormalizedEntropy(probs),
     );
   }
 

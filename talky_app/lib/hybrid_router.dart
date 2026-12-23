@@ -158,10 +158,24 @@ class HybridRouterConfig {
   final bool autoReturnAbjadToKata;
   final int autoReturnAbjadAbsenceMs;
 
+  // Signing zone ROI (optional; filters resting/edge hands before routing)
+  final bool enableSigningZoneRoi;
+  final double roiMinX;
+  final double roiMaxX;
+  final double roiMinY;
+  final double roiMaxY;
+
   // Sentence segmentation (Kata -> Kata)
   final double kataIdlePreRollStepMax;
   final double kataDirectMinWindowRawMotion;
+  final int kataDirectMinMovingFrames;
+  final double kataDirectConf;
+  final double kataDirectMinMargin;
+  final double kataDirectExitConf;
+  final double kataDirectExitMinMargin;
   final int kataRepeatGuardMs;
+  final double kataMaxEntropy;
+  final Set<String> negativeKataLabels;
 
   // Abjad static stabilization
   final double abjadAmbangYakin;
@@ -210,9 +224,29 @@ class HybridRouterConfig {
     this.manualKataGraceMs = 1200,
     this.autoReturnAbjadToKata = true,
     this.autoReturnAbjadAbsenceMs = 1350,
+    this.enableSigningZoneRoi = false,
+    this.roiMinX = 0.05,
+    this.roiMaxX = 0.95,
+    this.roiMinY = 0.04,
+    this.roiMaxY = 0.88,
     this.kataIdlePreRollStepMax = 0.010,
     this.kataDirectMinWindowRawMotion = 0.05,
+    this.kataDirectMinMovingFrames = 3,
+    this.kataDirectConf = 0.75,
+    this.kataDirectMinMargin = 0.25,
+    this.kataDirectExitConf = 0.85,
+    this.kataDirectExitMinMargin = 0.30,
     this.kataRepeatGuardMs = 1800,
+    this.kataMaxEntropy = 1.0,
+    this.negativeKataLabels = const {
+      'BUKAN_ISYARAT',
+      'TIDAK_ADA_ISYARAT',
+      'NONE',
+      'IDLE',
+      'BACKGROUND',
+      'NETRAL',
+      'NO_SIGN',
+    },
     this.abjadAmbangYakin = 0.78,
     this.abjadAmbangTampil = 0.72,
     this.abjadJendela = 4,
@@ -597,6 +631,28 @@ class HybridTranslationRouter {
     );
   }
 
+  bool _isHandInSigningZone(HybridHandInput hand) {
+    if (!config.enableSigningZoneRoi) return true;
+    if (hand.rawLandmarks.length < 10) return false;
+    final palmX = 0.5 * (hand.rawLandmarks[0].x + hand.rawLandmarks[9].x);
+    final palmY = 0.5 * (hand.rawLandmarks[0].y + hand.rawLandmarks[9].y);
+    return palmX >= config.roiMinX &&
+        palmX <= config.roiMaxX &&
+        palmY >= config.roiMinY &&
+        palmY <= config.roiMaxY;
+  }
+
+  bool _isNegativeKataPrediction(PredictionResult? pred) {
+    if (pred == null) return false;
+    return config.negativeKataLabels.contains(pred.letter.trim().toUpperCase());
+  }
+
+  bool _passesKataEntropy(PredictionResult pred) {
+    final entropy = pred.normalizedEntropy;
+    if (entropy == null) return true;
+    return entropy <= config.kataMaxEntropy;
+  }
+
   HybridStepResult processFrame({
     required List<HybridHandInput> hands,
     required bool isNewFrame,
@@ -606,7 +662,10 @@ class HybridTranslationRouter {
     List<double>? poseMeta5,
   }) {
     _currentPoseMeta5 = poseMeta5;
-    if (hands.isEmpty) {
+    final activeHands = config.enableSigningZoneRoi
+        ? hands.where(_isHandInSigningZone).toList(growable: false)
+        : hands;
+    if (activeHands.isEmpty) {
       return _handleNoHands(
         nowMs: nowMs,
         frameWidth: frameWidth,
@@ -631,7 +690,8 @@ class HybridTranslationRouter {
     if (_needsWarmup && _mode != DetectionMode.kata) {
       _warmupStartMs ??= nowMs;
       _warmupFrames++;
-      _prevRawHands = hands.map((h) => h.rawLandmarks).toList(growable: false);
+      _prevRawHands =
+          activeHands.map((h) => h.rawLandmarks).toList(growable: false);
       _smoothedStepMotion = 0;
 
       final elapsed = nowMs - _warmupStartMs!;
@@ -643,7 +703,7 @@ class HybridTranslationRouter {
         _lastStatus = LiveStatusData(
           phase: HybridPhase.warmup,
           hasHand: true,
-          handCount: hands.length,
+          handCount: activeHands.length,
           progress: 0,
         );
         return HybridStepResult(liveStatus: _lastStatus);
@@ -659,8 +719,9 @@ class HybridTranslationRouter {
     }
 
     // 2. Inter-frame motion velocity across raw landmarks
-    final rawStep = _computeHandsStepMotion(hands);
-    _prevRawHands = hands.map((h) => h.rawLandmarks).toList(growable: false);
+    final rawStep = _computeHandsStepMotion(activeHands);
+    _prevRawHands =
+        activeHands.map((h) => h.rawLandmarks).toList(growable: false);
     _smoothedStepMotion = 0.55 * rawStep + 0.45 * _smoothedStepMotion;
 
     final isHardMoving = rawStep > config.abjadResetStepHard ||
@@ -675,9 +736,9 @@ class HybridTranslationRouter {
     }
 
     // 3. Route by hand count & motion (supports 1-2 hand BISINDO Abjad + 1-2 hand Kata)
-    if (hands.length >= 2) {
+    if (activeHands.length >= 2) {
       return _processTwoHands(
-        hands: hands.sublist(0, 2),
+        hands: activeHands.sublist(0, 2),
         rawStep: rawStep,
         isHandSteady: isHandSteady,
         frameWidth: frameWidth,
@@ -687,7 +748,7 @@ class HybridTranslationRouter {
     }
 
     return _processSingleHand(
-      hand: hands.first,
+      hand: activeHands.first,
       rawStep: rawStep,
       isHandSteady: isHandSteady,
       frameWidth: frameWidth,
@@ -1212,9 +1273,9 @@ class HybridTranslationRouter {
       return HybridStepResult(liveStatus: _lastStatus);
     }
 
-    // 4. Anti-stationary window guard: require sustained multi-frame motion (>= 3 moving frames
-    //    and total energy >= kataDirectMinWindowRawMotion) so resting hands or a single jump
-    //    followed by stillness never fire phantom/duplicate words.
+    // 4. Anti-stationary window guard: require sustained multi-frame motion
+    //    (>= kataDirectMinMovingFrames and total energy >= kataDirectMinWindowRawMotion)
+    //    so resting hands or tiny non-sign fidgets never fire phantom/duplicate words.
     var sumRawMotion = 0.0;
     var movingFrames = 0;
     for (final m in _kataMotionBuffer) {
@@ -1222,11 +1283,12 @@ class HybridTranslationRouter {
       if (m > config.kataIdlePreRollStepMax) movingFrames++;
     }
     if (sumRawMotion < config.kataDirectMinWindowRawMotion ||
-        movingFrames < 3) {
+        movingFrames < config.kataDirectMinMovingFrames) {
       final normStep = computeKataWindowNormStep(
         _kataBuffer.map((f) => f.norm126).toList(growable: false),
       );
-      if (normStep < 0.003 || movingFrames < 2) {
+      if (normStep < config.kataMinNormStep ||
+          movingFrames < config.kataDirectMinMovingFrames) {
         _kataVotes.clear();
         while (_kataBuffer.length > 1) {
           _kataBuffer.removeAt(0);
@@ -1252,14 +1314,22 @@ class HybridTranslationRouter {
     );
     final sequence30 = _buildKataSequence(resampled);
     final pred = _predictKata(sequence30);
+    final isNegative = _isNegativeKataPrediction(pred);
+    final passesEntropy = pred != null && _passesKataEntropy(pred);
     final isStrictPair = pred != null && _isStrictKataPair(pred);
-    final reqConf = isStrictPair ? 0.85 : 0.75;
-    final reqMargin = isStrictPair ? 0.35 : 0.25;
+    final reqConf = isStrictPair
+        ? math.max(config.kataDirectConf, 0.85)
+        : config.kataDirectConf;
+    final reqMargin = isStrictPair
+        ? math.max(config.kataDirectMinMargin, 0.35)
+        : config.kataDirectMinMargin;
     final margin = pred != null ? computePredictionMargin(pred) : 0.0;
     final blockedByRepeat = pred != null &&
         _lastCommittedKata == pred.letter &&
         (nowMs - _lastCommittedKataMs) < config.kataRepeatGuardMs;
     final confident = pred != null &&
+        !isNegative &&
+        passesEntropy &&
         !blockedByRepeat &&
         pred.confidence >= reqConf &&
         margin >= reqMargin;
@@ -1299,6 +1369,8 @@ class HybridTranslationRouter {
     }
 
     final showLabel = pred != null &&
+            !isNegative &&
+            passesEntropy &&
             !blockedByRepeat &&
             pred.confidence >= config.kataAmbangTampil
         ? SmartTextComposer.formatWordLabel(pred.letter)
@@ -1329,7 +1401,7 @@ class HybridTranslationRouter {
       if (m > config.kataIdlePreRollStepMax) movingFrames++;
     }
     if (sumRawMotion < config.kataDirectMinWindowRawMotion ||
-        movingFrames < 3) {
+        movingFrames < config.kataDirectMinMovingFrames) {
       return null;
     }
 
@@ -1339,15 +1411,23 @@ class HybridTranslationRouter {
     );
     final seq = _buildKataSequence(resampled);
     final pred = _predictKata(seq);
-    if (pred == null) return null;
+    if (pred == null ||
+        _isNegativeKataPrediction(pred) ||
+        !_passesKataEntropy(pred)) {
+      return null;
+    }
 
     final blockedByRepeat = _lastCommittedKata == pred.letter &&
         (nowMs - _lastCommittedKataMs) < config.kataRepeatGuardMs;
     if (blockedByRepeat) return null;
 
     final isStrictPair = _isStrictKataPair(pred);
-    final reqConf = isStrictPair ? 0.88 : 0.85;
-    final reqMargin = isStrictPair ? 0.35 : 0.30;
+    final reqConf = isStrictPair
+        ? math.max(config.kataDirectExitConf, 0.88)
+        : config.kataDirectExitConf;
+    final reqMargin = isStrictPair
+        ? math.max(config.kataDirectExitMinMargin, 0.35)
+        : config.kataDirectExitMinMargin;
     final margin = computePredictionMargin(pred);
     if (pred.confidence < reqConf || margin < reqMargin) {
       return null;
@@ -1720,7 +1800,11 @@ class HybridTranslationRouter {
     );
     final seq132 = _buildKataSequence(resampled);
     final pred = _predictKata(seq132);
-    if (pred == null) return null;
+    if (pred == null ||
+        _isNegativeKataPrediction(pred) ||
+        !_passesKataEntropy(pred)) {
+      return null;
+    }
 
     final baseConf = isTwoHandWindow
         ? config.kata2HandAmbangYakin
@@ -1875,12 +1959,17 @@ class HybridTranslationRouter {
     );
     final sequence30 = _buildKataSequence(resampled);
     final pred = _predictKata(sequence30);
+    final isNegative = _isNegativeKataPrediction(pred);
+    final passesEntropy = pred != null && _passesKataEntropy(pred);
     final isStrictPair = pred != null && _isStrictKataPair(pred);
     final ambangYakin = isStrictPair ? math.max(baseConf, 0.85) : baseConf;
     final minMargin = isStrictPair ? math.max(baseMargin, 0.35) : baseMargin;
     final margin = pred != null ? computePredictionMargin(pred) : 0.0;
-    final confident =
-        pred != null && pred.confidence >= ambangYakin && margin >= minMargin;
+    final confident = pred != null &&
+        !isNegative &&
+        passesEntropy &&
+        pred.confidence >= ambangYakin &&
+        margin >= minMargin;
 
     if (_kataVotes.length >= config.kataJendelaSuara) {
       _kataVotes.removeFirst();
@@ -1921,7 +2010,10 @@ class HybridTranslationRouter {
       return HybridStepResult(liveStatus: _lastStatus, commit: commit);
     }
 
-    final showLabel = pred != null && pred.confidence >= config.kataAmbangTampil
+    final showLabel = pred != null &&
+            !isNegative &&
+            passesEntropy &&
+            pred.confidence >= config.kataAmbangTampil
         ? SmartTextComposer.formatWordLabel(pred.letter)
         : null;
     _lastStatus = LiveStatusData(

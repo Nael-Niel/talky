@@ -16,6 +16,7 @@ class PredictionResult {
   final bool isFreshTrigger;
   final bool isDrawing;
   final String? rejectReason;
+  final double? normalizedEntropy;
 
   PredictionResult({
     required this.letter,
@@ -26,6 +27,7 @@ class PredictionResult {
     this.isFreshTrigger = false,
     this.isDrawing = false,
     this.rejectReason,
+    this.normalizedEntropy,
   });
 
   @override
