@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hand_landmarker/hand_landmarker.dart';
 
@@ -9,6 +11,9 @@ import 'hand_source.dart';
 import 'sibi_normalizer.dart';
 
 class _MobileHandSource extends HandSource {
+  static const MethodChannel _poseChannel =
+      MethodChannel('talky/pose_landmarker');
+
   CameraController? _controller;
   HandLandmarkerPlugin? _plugin;
   int _numHands = 2;
@@ -18,13 +23,33 @@ class _MobileHandSource extends HandSource {
   int _lastDetectMs = 0;
   List<List<double>> _latestHands = const [];
   bool _hasUnreadFrame = false;
+  bool _poseReady = false;
+  bool _poseInitStarted = false;
+  bool _isDetectingPose = false;
+  int _poseFrameCounter = 0;
+  List<double>? _lastPoseMeta5;
   final Float64List _multiBuf = Float64List(135);
   Size _videoSize = Size.zero;
 
   static const int _minIntervalMs = 50;
+  static const double _minHandSpan = 0.045;
 
   @override
-  Future<void> preload() async {}
+  Future<void> preload() async {
+    unawaited(_initPose());
+  }
+
+  Future<void> _initPose() async {
+    if (!Platform.isAndroid || _poseReady || _poseInitStarted) return;
+    _poseInitStarted = true;
+    try {
+      final ok = await _poseChannel.invokeMethod<bool>('init');
+      _poseReady = ok == true;
+      if (!_poseReady) _poseInitStarted = false;
+    } catch (_) {
+      _poseInitStarted = false;
+    }
+  }
 
   @override
   Future<void> setNumHands(int numHands) async {
@@ -41,13 +66,13 @@ class _MobileHandSource extends HandSource {
     try {
       return HandLandmarkerPlugin.create(
         numHands: numHands,
-        minHandDetectionConfidence: 0.45,
+        minHandDetectionConfidence: 0.70,
         delegate: HandLandmarkerDelegate.gpu,
       );
     } catch (_) {
       return HandLandmarkerPlugin.create(
         numHands: numHands,
-        minHandDetectionConfidence: 0.45,
+        minHandDetectionConfidence: 0.70,
         delegate: HandLandmarkerDelegate.cpu,
       );
     }
@@ -82,6 +107,7 @@ class _MobileHandSource extends HandSource {
     );
 
     _plugin ??= _createPlugin(_numHands);
+    unawaited(_initPose());
 
     await controller.initialize();
     _controller = controller;
@@ -128,6 +154,10 @@ class _MobileHandSource extends HandSource {
         for (final h in hands.take(2)) {
           if (h.landmarks.length != 21) continue;
           final flat = <double>[];
+          var minX = double.infinity;
+          var maxX = double.negativeInfinity;
+          var minY = double.infinity;
+          var maxY = double.negativeInfinity;
           for (final lm in h.landmarks) {
             // hand_landmarker mengembalikan koordinat di ruang sensor mentah (belum berotasi).
             // Putar searah jarum jam sebesar sensorOrientation agar selaras dengan tampilan potret.
@@ -136,15 +166,56 @@ class _MobileHandSource extends HandSource {
               lm.y,
               _sensorOrientation,
             );
+            if (rot.x < minX) minX = rot.x;
+            if (rot.x > maxX) maxX = rot.x;
+            if (rot.y < minY) minY = rot.y;
+            if (rot.y > maxY) maxY = rot.y;
             flat.add(rot.x);
             flat.add(rot.y);
             flat.add(lm.z);
           }
+          final spanX = maxX - minX;
+          final spanY = maxY - minY;
+          final span = spanX >= spanY ? spanX : spanY;
+          if (span < _minHandSpan) continue;
           mapped.add(flat);
         }
         _latestHands = mapped;
       }
       _hasUnreadFrame = true;
+
+      if (Platform.isAndroid &&
+          _poseReady &&
+          !_isDetectingPose &&
+          image.planes.length >= 3) {
+        final shouldRunPose =
+            _lastPoseMeta5 == null || (_poseFrameCounter % 3 == 0);
+        _poseFrameCounter++;
+        if (shouldRunPose) {
+          final yCopy = Uint8List.fromList(image.planes[0].bytes);
+          final uCopy = Uint8List.fromList(image.planes[1].bytes);
+          final vCopy = Uint8List.fromList(image.planes[2].bytes);
+          final yRowStride = image.planes[0].bytesPerRow;
+          final uvRowStride = image.planes[1].bytesPerRow;
+          final uvPixelStride = image.planes[1].bytesPerPixel ?? 1;
+          final w = image.width;
+          final h = image.height;
+          final rot = _sensorOrientation;
+          unawaited(
+            _detectPoseAsync(
+              yBytes: yCopy,
+              uBytes: uCopy,
+              vBytes: vCopy,
+              width: w,
+              height: h,
+              yRowStride: yRowStride,
+              uvRowStride: uvRowStride,
+              uvPixelStride: uvPixelStride,
+              rotation: rot,
+            ),
+          );
+        }
+      }
     } catch (_) {
       // Abaikan frame yang gagal didekode agar stream tidak berhenti
     } finally {
@@ -152,9 +223,54 @@ class _MobileHandSource extends HandSource {
     }
   }
 
+  Future<void> _detectPoseAsync({
+    required Uint8List yBytes,
+    required Uint8List uBytes,
+    required Uint8List vBytes,
+    required int width,
+    required int height,
+    required int yRowStride,
+    required int uvRowStride,
+    required int uvPixelStride,
+    required int rotation,
+  }) async {
+    _isDetectingPose = true;
+    try {
+      final raw = await _poseChannel.invokeMethod<List<Object?>>(
+        'detectPose',
+        <String, Object>{
+          'yBytes': yBytes,
+          'uBytes': uBytes,
+          'vBytes': vBytes,
+          'width': width,
+          'height': height,
+          'yRowStride': yRowStride,
+          'uvRowStride': uvRowStride,
+          'uvPixelStride': uvPixelStride,
+          'rotation': rotation,
+        },
+      );
+      if (raw != null && raw.length >= 6 && _streamActive) {
+        final vals =
+            raw.map((e) => (e as num).toDouble()).toList(growable: false);
+        final meta = SibiNormalizer.poseMeta5FromRawLandmarks(vals, rotation);
+        if (meta != null) {
+          _lastPoseMeta5 = meta;
+        }
+      }
+    } catch (_) {
+      // Pose opsional: abaikan error transien
+    } finally {
+      _isDetectingPose = false;
+    }
+  }
+
   Future<void> _stopCameraOnly() async {
     _streamActive = false;
     _isDetecting = false;
+    _isDetectingPose = false;
+    _poseFrameCounter = 0;
+    _lastPoseMeta5 = null;
     _latestHands = const [];
     _hasUnreadFrame = false;
     _videoSize = Size.zero;
@@ -178,6 +294,11 @@ class _MobileHandSource extends HandSource {
     await _stopCameraOnly();
     _plugin?.dispose();
     _plugin = null;
+    if (Platform.isAndroid && _poseReady) {
+      _poseReady = false;
+      _poseInitStarted = false;
+      unawaited(_poseChannel.invokeMethod<void>('close').catchError((_) {}));
+    }
   }
 
   @override
@@ -225,6 +346,12 @@ class _MobileHandSource extends HandSource {
     }
     _multiBuf[129] = _hasUnreadFrame ? 1.0 : 0.0;
     _hasUnreadFrame = false;
+    final pm = _lastPoseMeta5;
+    if (pm != null && pm.length >= 5) {
+      for (var i = 0; i < 5; i++) {
+        _multiBuf[130 + i] = pm[i];
+      }
+    }
     return _multiBuf;
   }
 }

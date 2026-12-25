@@ -428,4 +428,28 @@ class SibiNormalizer {
       return <double>[...frames[t].norm126, ...motion[t], ...poseFeats[t]];
     }, growable: false);
   }
+
+  /// Mengubah 6 nilai mentah [p0.x, p0.y, p11.x, p11.y, p12.x, p12.y] dari
+  /// PoseLandmarker Android (ruang sensor mentah) menjadi poseMeta5
+  /// [sh_cx, sh_cy, sh_w, nose_y, sh_tilt] pada ruang potret tegak.
+  static List<double>? poseMeta5FromRawLandmarks(
+    List<double> raw6,
+    int sensorOrientation,
+  ) {
+    if (raw6.length < 6) return null;
+    final p0 = rotateNormalizedPoint(raw6[0], raw6[1], sensorOrientation);
+    final p11 = rotateNormalizedPoint(raw6[2], raw6[3], sensorOrientation);
+    final p12 = rotateNormalizedPoint(raw6[4], raw6[5], sensorOrientation);
+    final dx = p11.x - p12.x;
+    final dy = p11.y - p12.y;
+    final shW = sqrt(dx * dx + dy * dy);
+    if (shW <= 1e-6) return null;
+    return <double>[
+      0.5 * (p11.x + p12.x),
+      0.5 * (p11.y + p12.y),
+      shW,
+      p0.y,
+      p12.y - p11.y,
+    ];
+  }
 }

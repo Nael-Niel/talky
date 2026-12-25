@@ -386,7 +386,7 @@ double computeKeypointStepMotion(
     }
   }
   final mean2dStep = sum / keyIndices.length;
-  final scaleStep = (currSpan - prevSpan).abs() * 0.65;
+  final scaleStep = (currSpan - prevSpan).abs() * 0.85;
   return math.max(mean2dStep, scaleStep);
 }
 
@@ -651,6 +651,10 @@ class HybridTranslationRouter {
     final entropy = pred.normalizedEntropy;
     if (entropy == null) return true;
     return entropy <= config.kataMaxEntropy;
+  }
+
+  bool _passesKataOod(PredictionResult? pred) {
+    return pred != null && pred.rejectReason == null;
   }
 
   HybridStepResult processFrame({
@@ -1316,6 +1320,7 @@ class HybridTranslationRouter {
     final pred = _predictKata(sequence30);
     final isNegative = _isNegativeKataPrediction(pred);
     final passesEntropy = pred != null && _passesKataEntropy(pred);
+    final passesOod = _passesKataOod(pred);
     final isStrictPair = pred != null && _isStrictKataPair(pred);
     final reqConf = isStrictPair
         ? math.max(config.kataDirectConf, 0.85)
@@ -1330,6 +1335,7 @@ class HybridTranslationRouter {
     final confident = pred != null &&
         !isNegative &&
         passesEntropy &&
+        passesOod &&
         !blockedByRepeat &&
         pred.confidence >= reqConf &&
         margin >= reqMargin;
@@ -1371,6 +1377,7 @@ class HybridTranslationRouter {
     final showLabel = pred != null &&
             !isNegative &&
             passesEntropy &&
+            passesOod &&
             !blockedByRepeat &&
             pred.confidence >= config.kataAmbangTampil
         ? SmartTextComposer.formatWordLabel(pred.letter)
@@ -1378,7 +1385,7 @@ class HybridTranslationRouter {
     _lastStatus = LiveStatusData(
       phase: HybridPhase.bufferingKata,
       label: showLabel,
-      confidence: pred?.confidence ?? 0,
+      confidence: passesOod ? (pred?.confidence ?? 0) : 0,
       progress: _kataVotes.isNotEmpty
           ? _kataVotes.length / config.kataMinSuara
           : 0.5,
@@ -1413,7 +1420,8 @@ class HybridTranslationRouter {
     final pred = _predictKata(seq);
     if (pred == null ||
         _isNegativeKataPrediction(pred) ||
-        !_passesKataEntropy(pred)) {
+        !_passesKataEntropy(pred) ||
+        !_passesKataOod(pred)) {
       return null;
     }
 
@@ -1802,7 +1810,8 @@ class HybridTranslationRouter {
     final pred = _predictKata(seq132);
     if (pred == null ||
         _isNegativeKataPrediction(pred) ||
-        !_passesKataEntropy(pred)) {
+        !_passesKataEntropy(pred) ||
+        !_passesKataOod(pred)) {
       return null;
     }
 
@@ -1961,6 +1970,7 @@ class HybridTranslationRouter {
     final pred = _predictKata(sequence30);
     final isNegative = _isNegativeKataPrediction(pred);
     final passesEntropy = pred != null && _passesKataEntropy(pred);
+    final passesOod = _passesKataOod(pred);
     final isStrictPair = pred != null && _isStrictKataPair(pred);
     final ambangYakin = isStrictPair ? math.max(baseConf, 0.85) : baseConf;
     final minMargin = isStrictPair ? math.max(baseMargin, 0.35) : baseMargin;
@@ -1968,6 +1978,7 @@ class HybridTranslationRouter {
     final confident = pred != null &&
         !isNegative &&
         passesEntropy &&
+        passesOod &&
         pred.confidence >= ambangYakin &&
         margin >= minMargin;
 
@@ -2013,13 +2024,14 @@ class HybridTranslationRouter {
     final showLabel = pred != null &&
             !isNegative &&
             passesEntropy &&
+            passesOod &&
             pred.confidence >= config.kataAmbangTampil
         ? SmartTextComposer.formatWordLabel(pred.letter)
         : null;
     _lastStatus = LiveStatusData(
       phase: HybridPhase.bufferingKata,
       label: showLabel,
-      confidence: pred?.confidence ?? 0,
+      confidence: passesOod ? (pred?.confidence ?? 0) : 0,
       progress: bestCount > 0 ? bestCount / config.kataMinSuara : 0.65,
       bufferCount: bufLen,
       bufferTarget: config.kataSequenceLen,

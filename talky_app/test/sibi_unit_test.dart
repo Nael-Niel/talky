@@ -2474,5 +2474,186 @@ void main() {
         expect(router.composer.text, isEmpty);
       }
     });
+
+    test('KataClassifier memuat kata_bounds.json (20 kelas) dan memvalidasi OOD Gate 18D', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final kataClassifier = KataClassifier();
+      await kataClassifier.init();
+
+      expect(kataClassifier.hasOodBounds, isTrue);
+      final bounds = kataClassifier.oodBounds!;
+      expect(bounds.classCount, equals(20));
+      expect(bounds.containsClass('KAMU'), isTrue);
+      expect(bounds.containsClass('APA'), isTrue);
+      expect(bounds.containsClass('HALO'), isTrue);
+      expect(bounds.containsClass('TERIMA_KASIH'), isTrue);
+
+      // Uji langsung dari prototipe tangan terbuka (1 tangan) vs kepalan/2 tangan berbeda ekstrem
+      List<double> buildOpenHandFrame({required bool withSecondHand}) {
+        final f = List<double>.filled(138, 0.0);
+        // Hand 1: telapak terbuka (ujung jari jauh dari pergelangan)
+        for (var j = 1; j < 21; j++) {
+          final finger = (j - 1) ~/ 4;
+          final seg = ((j - 1) % 4) + 1;
+          f[j * 3] = (finger - 2) * 0.22;
+          f[j * 3 + 1] = -seg * 0.35;
+          f[j * 3 + 2] = 0.0;
+        }
+        if (withSecondHand) {
+          // Hand 2: tangan kedua aktif dengan bentuk melebar ekstrem
+          for (var j = 1; j < 21; j++) {
+            final finger = (j - 1) ~/ 4;
+            final seg = ((j - 1) % 4) + 1;
+            f[63 + j * 3] = (finger - 2) * 0.40;
+            f[63 + j * 3 + 1] = -seg * 0.60;
+            f[63 + j * 3 + 2] = 0.0;
+          }
+        }
+        return f;
+      }
+
+      final validSeq = List.generate(30, (_) => buildOpenHandFrame(withSecondHand: false));
+      final extremeOodSeq = List.generate(30, (_) => buildOpenHandFrame(withSecondHand: true));
+
+      final customBounds = KataOodBounds.fromJsonMap({
+        'version': 1,
+        'feature_dim': 18,
+        'proto_count': 1,
+        'classes': ['HALO'],
+        'l2_th': [0.45],
+        'protos': [
+          [KataOodBounds.computeSequenceSignature18(validSeq)],
+        ],
+      });
+      expect(customBounds.isSequenceInBounds('HALO', validSeq), isTrue);
+      expect(customBounds.isSequenceInBounds('HALO', extremeOodSeq), isFalse);
+
+      // Uji prediksi KataClassifier pada sekuens acak/ekstrem terhadap batas asli kata_bounds.json
+      final weirdSeq = List.generate(
+        30,
+        (_) => List.generate(
+          138,
+          (i) => i < 126 ? ((i % 7 == 0) ? 4.0 : -0.5 * (i % 3)) : 0.0,
+        ),
+      );
+      final oodPred = kataClassifier.predict(weirdSeq, oodGate: true);
+      expect(oodPred, isNotNull);
+      expect(oodPred!.rejectReason, isNotNull);
+      final oodOff = kataClassifier.predict(weirdSeq, oodGate: false);
+      expect(oodOff, isNotNull);
+      expect(oodOff!.rejectReason, isNull);
+    });
+
+    test('HybridTranslationRouter menolak prediksi Kata yang memiliki rejectReason OOD (live & hand-exit)', () {
+      List<Landmark3D> makeHandAt(double cx, double cy) {
+        return List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 4) * 0.01, y: cy - (i ~/ 4) * 0.01, z: 0.0),
+        );
+      }
+
+      final router = HybridTranslationRouter(
+        config: const HybridRouterConfig(
+          kataMinFrames: 8,
+          kataJendelaSuara: 2,
+          kataMinSuara: 2,
+          kataDirectMinWindowRawMotion: 0.12,
+          kataDirectMinMovingFrames: 4,
+          kataDirectConf: 0.80,
+          kataDirectMinMargin: 0.25,
+          kataMaxEntropy: 0.50,
+        ),
+        initialMode: DetectionMode.kata,
+        predictStaticMulti: (_, {required handCount}) => null,
+        predictKata: (_) => PredictionResult(
+          letter: 'HALO',
+          confidence: 0.96,
+          classIndex: 0,
+          top3: const [MapEntry('HALO', 0.96), MapEntry('SAYA', 0.02)],
+          rejectReason: 'Gerakan luar batas (HALO)',
+          normalizedEntropy: 0.08,
+        ),
+        processDynamicJz: ({
+          required rawLandmarks,
+          modelLandmarks,
+          required frameWidth,
+          required frameHeight,
+          nowSec,
+        }) =>
+            null,
+      );
+
+      var t = 1000;
+      for (int i = 0; i < 14; i++) {
+        final lm = makeHandAt(0.30 + i * 0.03, 0.50);
+        final step = router.processFrame(
+          hands: [
+            HybridHandInput(
+              rawLandmarks: lm,
+              modelLandmarks: lm,
+              modelHandedness: 'Right',
+            ),
+          ],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: t,
+        );
+        expect(step.commit, isNull);
+        expect(step.liveStatus.label, isNull);
+        expect(step.liveStatus.confidence, equals(0.0));
+        t += 40;
+      }
+
+      // Saat tangan turun keluar layar (hand-exit flush), prediksi OOD tetap ditolak
+      final exitStep = router.processFrame(
+        hands: const [],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: t + 100,
+      );
+      expect(exitStep.commit, isNull);
+      expect(router.composer.text, isEmpty);
+    });
+
+    test('poseMeta5FromRawLandmarks menghitung meta bahu/hidung untuk 0 dan 270 derajat', () {
+      // Input tidak lengkap atau lebar bahu 0 -> null
+      expect(SibiNormalizer.poseMeta5FromRawLandmarks(const [0.5, 0.2], 0), isNull);
+      expect(
+        SibiNormalizer.poseMeta5FromRawLandmarks(
+          const [0.5, 0.2, 0.4, 0.5, 0.4, 0.5],
+          0,
+        ),
+        isNull,
+      );
+
+      // 0 derajat: nose=(0.5, 0.2), shL=(0.3, 0.5), shR=(0.7, 0.52)
+      final meta0 = SibiNormalizer.poseMeta5FromRawLandmarks(
+        const [0.5, 0.2, 0.3, 0.5, 0.7, 0.52],
+        0,
+      )!;
+      expect(meta0.length, equals(5));
+      expect(meta0[0], closeTo(0.5, 1e-6));
+      expect(meta0[1], closeTo(0.51, 1e-6));
+      expect(meta0[2], closeTo(math.sqrt(0.4 * 0.4 + 0.02 * 0.02), 1e-6));
+      expect(meta0[3], closeTo(0.2, 1e-6));
+      expect(meta0[4], closeTo(0.02, 1e-6));
+
+      // 270 derajat: rotateNormalizedPoint(x, y, 270) = (y, 1 - x)
+      // nose=(0.2, 0.5) -> (0.5, 0.8)
+      // shL=(0.48, 0.3) -> (0.3, 0.52)
+      // shR=(0.52, 0.7) -> (0.7, 0.48)
+      final meta270 = SibiNormalizer.poseMeta5FromRawLandmarks(
+        const [0.2, 0.5, 0.48, 0.3, 0.52, 0.7],
+        270,
+      )!;
+      expect(meta270.length, equals(5));
+      expect(meta270[0], closeTo(0.5, 1e-6)); // sh_cx
+      expect(meta270[1], closeTo(0.5, 1e-6)); // sh_cy
+      expect(meta270[2], closeTo(math.sqrt(0.4 * 0.4 + 0.04 * 0.04), 1e-6)); // sh_w
+      expect(meta270[3], closeTo(0.8, 1e-6)); // nose_y = 1 - 0.2
+      expect(meta270[4], closeTo(-0.04, 1e-6)); // sh_tilt = p12.y - p11.y = 0.48 - 0.52
+    });
   });
 }
