@@ -502,7 +502,7 @@ void main() {
       expect(seqPose[1][133], lessThan(-0.10));
     });
 
-    test('KataClassifier memuat kata_weights.json (20 kelas, 138 fitur + inputBn) dan menjalankan inferensi 1D-CNN', () async {
+    test('KataClassifier memuat kata_weights.json (21 kelas, 138 fitur + inputBn) dan menjalankan inferensi 1D-CNN', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final kataClassifier = KataClassifier();
       await kataClassifier.init();
@@ -510,10 +510,10 @@ void main() {
       expect(kataClassifier.isReady, isTrue);
       expect(kataClassifier.sequenceLength, equals(30));
       expect(kataClassifier.numFeatures, equals(138));
-      expect(kataClassifier.labels.length, equals(20));
+      expect(kataClassifier.labels.length, equals(21));
       expect(
         kataClassifier.labels,
-        containsAll(['APA', 'HALO', 'KAMU', 'MAAF', 'SELAMAT', 'TERIMA_KASIH', 'TULI']),
+        containsAll(['APA', 'BUKAN_ISYARAT', 'HALO', 'KAMU', 'MAAF', 'SELAMAT', 'TERIMA_KASIH', 'TULI']),
       );
       for (final removed in const [
         'AIR',
@@ -2475,14 +2475,15 @@ void main() {
       }
     });
 
-    test('KataClassifier memuat kata_bounds.json (20 kelas) dan memvalidasi OOD Gate 18D', () async {
+    test('KataClassifier memuat kata_bounds.json (21 kelas) dan memvalidasi OOD Gate 18D', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       final kataClassifier = KataClassifier();
       await kataClassifier.init();
 
       expect(kataClassifier.hasOodBounds, isTrue);
       final bounds = kataClassifier.oodBounds!;
-      expect(bounds.classCount, equals(20));
+      expect(bounds.classCount, equals(21));
+      expect(bounds.containsClass('BUKAN_ISYARAT'), isTrue);
       expect(bounds.containsClass('KAMU'), isTrue);
       expect(bounds.containsClass('APA'), isTrue);
       expect(bounds.containsClass('HALO'), isTrue);

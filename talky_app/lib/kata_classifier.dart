@@ -183,7 +183,7 @@ class _DenseLayer {
   });
 }
 
-/// 1D-CNN untuk Mode Kata BISINDO (20 kelas, input [30, 138]):
+/// 1D-CNN untuk Mode Kata BISINDO (21 kelas: 20 kata BISINDO + 1 kelas negatif BUKAN_ISYARAT, input [30, 138]):
 /// - Di Android/iOS memakai `tflite_flutter` (`assets/model/talky_kata_1dcnn.tflite` + `labels_kata.txt`).
 /// - Di Chrome Web / unit test memakai bobot JSON pure Dart (`assets/model/kata_weights.json`)
 ///   lengkap dengan `inputBnScale`/`inputBnOffset`.

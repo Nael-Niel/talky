@@ -18,6 +18,8 @@ extension type _TalkyHand._(JSObject _) implements JSObject {
   external JSFloat32Array? detectMulti();
   external JSString size();
   external JSObject get video;
+  external JSObject createViewElement();
+  external void ensurePlaying();
 }
 
 const _viewType = 'talky-video';
@@ -27,6 +29,7 @@ bool _terdaftar = false;
 
 class _WebHandSource implements HandSource {
   Size _ukuran = Size.zero;
+  int _previewEpoch = 0;
 
   @override
   Future<void> preload() async {
@@ -48,11 +51,14 @@ class _WebHandSource implements HandSource {
           'Pustaka MediaPipe belum termuat. Periksa koneksi internet lalu muat ulang halaman.');
     }
     if (!_terdaftar) {
-      ui_web.platformViewRegistry
-          .registerViewFactory(_viewType, (int id) => _talkyHand!.video);
+      ui_web.platformViewRegistry.registerViewFactory(
+        _viewType,
+        (int id) => _talkyHand!.createViewElement(),
+      );
       _terdaftar = true;
     }
     _ukuran = Size.zero;
+    _previewEpoch++;
     await t.init(_modelAssetUrl.toJS, _poseModelAssetUrl.toJS).toDart;
     await t.start((depan ? 'user' : 'environment').toJS).toDart;
   }
@@ -64,6 +70,7 @@ class _WebHandSource implements HandSource {
       throw StateError('Pustaka MediaPipe belum termuat.');
     }
     _ukuran = Size.zero;
+    _previewEpoch++;
     await t.switchCamera((depan ? 'user' : 'environment').toJS).toDart;
   }
 
@@ -97,7 +104,13 @@ class _WebHandSource implements HandSource {
   }
 
   @override
-  Widget buildPreview() => const HtmlElementView(viewType: _viewType);
+  Widget buildPreview() => HtmlElementView(
+        key: ValueKey<int>(_previewEpoch),
+        viewType: _viewType,
+        onPlatformViewCreated: (_) {
+          _talkyHand?.ensurePlaying();
+        },
+      );
 
   @override
   List<double>? detect() {

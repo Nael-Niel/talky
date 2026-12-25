@@ -88,6 +88,9 @@ async function stopStreamCleanly() {
     });
     stream = null;
   }
+  try {
+    video.pause();
+  } catch (_) {}
   video.srcObject = null;
   lastVideoTime = -1;
   hasLastResult = false;
@@ -95,6 +98,22 @@ async function stopStreamCleanly() {
   if (hadStream) {
     // Beri jeda singkat agar driver kamera / Chrome Android melepas lock stream lama
     await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+}
+
+function ensureVideoPlaying() {
+  if (!stream || isSwitching) return;
+  video.muted = true;
+  video.playsInline = true;
+  video.autoplay = true;
+  if (video.srcObject !== stream) {
+    video.srcObject = stream;
+  }
+  if (video.paused || video.readyState < 2) {
+    const p = video.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
   }
 }
 
@@ -114,6 +133,9 @@ async function openStream({ facing, deviceId = null, exactFacing = false }) {
   });
   stream = newStream;
   activeFacing = facing;
+  video.muted = true;
+  video.playsInline = true;
+  video.autoplay = true;
   video.srcObject = stream;
   video.style.transform = facing === "user" ? "scaleX(-1)" : "none";
   await video.play();
@@ -129,6 +151,9 @@ function encodeHandedness(cat) {
 }
 
 function canRunDetect() {
+  if (Boolean(stream) && !isSwitching && video.paused) {
+    ensureVideoPlaying();
+  }
   return (
     Boolean(landmarker) &&
     Boolean(stream) &&
@@ -178,6 +203,23 @@ function nextMonotonicPoseTs() {
 
 window.talkyHand = {
   video,
+
+  ensurePlaying() {
+    ensureVideoPlaying();
+  },
+
+  createViewElement() {
+    const host = document.createElement("div");
+    host.style.width = "100%";
+    host.style.height = "100%";
+    host.style.overflow = "hidden";
+    host.style.backgroundColor = "#000";
+    host.style.pointerEvents = "none";
+    host.appendChild(video);
+    requestAnimationFrame(() => ensureVideoPlaying());
+    setTimeout(() => ensureVideoPlaying(), 80);
+    return host;
+  },
 
   async init(modelUrl, poseModelUrl = null) {
     cachedModelUrl = modelUrl;
@@ -336,6 +378,9 @@ window.talkyHand = {
       });
       stream = null;
     }
+    try {
+      video.pause();
+    } catch (_) {}
     video.srcObject = null;
     lastVideoTime = -1;
     hasLastResult = false;
