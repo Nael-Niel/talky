@@ -311,11 +311,16 @@ class _MobileHandSource extends HandSource {
       return const SizedBox.shrink();
     }
     final ps = controller.value.previewSize;
-    final w = (ps != null && ps.height > 0) ? ps.height : 480.0;
-    final h = (ps != null && ps.width > 0) ? ps.width : 640.0;
+    final rotated = _sensorOrientation == 90 || _sensorOrientation == 270;
+    final w = (ps != null && ps.width > 0 && ps.height > 0)
+        ? (rotated ? ps.height : ps.width)
+        : 480.0;
+    final h = (ps != null && ps.width > 0 && ps.height > 0)
+        ? (rotated ? ps.width : ps.height)
+        : 640.0;
     return SizedBox.expand(
       child: FittedBox(
-        fit: BoxFit.contain,
+        fit: BoxFit.cover,
         clipBehavior: Clip.hardEdge,
         child: SizedBox(
           width: w,

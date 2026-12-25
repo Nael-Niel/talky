@@ -550,14 +550,14 @@ class _TranslateScreenState extends State<TranslateScreen>
           child: _pilihanMode(),
         ),
         Expanded(
-          flex: 9,
+          flex: 13,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(22, 4, 22, 10),
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
             child: _kartuKamera(),
           ),
         ),
         Expanded(
-          flex: 10,
+          flex: 8,
           child: _panelHasil(kosong),
         ),
       ],
