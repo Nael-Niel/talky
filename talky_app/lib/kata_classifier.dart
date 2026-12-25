@@ -5,7 +5,144 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'sibi_classifier.dart';
+import 'sibi_normalizer.dart';
 import 'tflite_runner.dart';
+
+class _KataOodEntry {
+  final double l2Th;
+  final List<List<double>> protos;
+
+  const _KataOodEntry({
+    required this.l2Th,
+    required this.protos,
+  });
+}
+
+/// Profil OOD Gate (`kata_bounds.json`) berbasis 18D signature tangan rotasi-invarian
+/// (Android & Web safe: hanya memakai fitur tangan 0..125 tanpa ketergantungan pose bahu).
+class KataOodBounds {
+  final int featureDim;
+  final Map<String, _KataOodEntry> _entries;
+
+  const KataOodBounds._({
+    required this.featureDim,
+    required Map<String, _KataOodEntry> entries,
+  }) : _entries = entries;
+
+  int get classCount => _entries.length;
+  bool containsClass(String label) => _entries.containsKey(label);
+
+  List<double>? prototypeSignature(String label, {int protoIndex = 0}) {
+    final entry = _entries[label];
+    if (entry == null || protoIndex < 0 || protoIndex >= entry.protos.length) {
+      return null;
+    }
+    return List<double>.from(entry.protos[protoIndex], growable: false);
+  }
+
+  static KataOodBounds fromJsonMap(Map<String, dynamic> data) {
+    final featureDim = (data['feature_dim'] as num?)?.toInt() ?? 18;
+    final classes = (data['classes'] as List).cast<String>();
+    final l2ThList = data['l2_th'] as List;
+    final protosList = data['protos'] as List;
+
+    final entries = <String, _KataOodEntry>{};
+    for (var i = 0; i < classes.length; i++) {
+      final th = (l2ThList[i] as num).toDouble();
+      final rawProtos = protosList[i] as List;
+      final protos = rawProtos
+          .map(
+            (row) => (row as List)
+                .map((v) => (v as num).toDouble())
+                .toList(growable: false),
+          )
+          .toList(growable: false);
+      entries[classes[i]] = _KataOodEntry(l2Th: th, protos: protos);
+    }
+    return KataOodBounds._(featureDim: featureDim, entries: entries);
+  }
+
+  /// Menghitung 18D signature rotasi-invarian rata-rata frame aktif tangan 1 & tangan 2,
+  /// identik dengan `seq_signature_18()` di `kata/03b_export_kata_bounds.py`.
+  static List<double> computeSequenceSignature18(List<List<double>> sequence) {
+    final h1Sum = List<double>.filled(9, 0.0);
+    final h2Sum = List<double>.filled(9, 0.0);
+    var h1Count = 0;
+    var h2Count = 0;
+
+    for (final frame in sequence) {
+      if (frame.length < 126) continue;
+      var h1Active = false;
+      for (var i = 0; i < 63; i++) {
+        if (frame[i].abs() > 1e-6) {
+          h1Active = true;
+          break;
+        }
+      }
+      if (h1Active) {
+        final sig1 = SibiNormalizer.handSignature63(frame.sublist(0, 63));
+        for (var i = 0; i < 9; i++) {
+          h1Sum[i] += sig1[i];
+        }
+        h1Count++;
+      }
+
+      var h2Active = false;
+      for (var i = 63; i < 126; i++) {
+        if (frame[i].abs() > 1e-6) {
+          h2Active = true;
+          break;
+        }
+      }
+      if (h2Active) {
+        final sig2 = SibiNormalizer.handSignature63(frame.sublist(63, 126));
+        for (var i = 0; i < 9; i++) {
+          h2Sum[i] += sig2[i];
+        }
+        h2Count++;
+      }
+    }
+
+    final out = List<double>.filled(18, 0.0);
+    if (h1Count > 0) {
+      final inv1 = 1.0 / h1Count;
+      for (var i = 0; i < 9; i++) {
+        out[i] = h1Sum[i] * inv1;
+      }
+    }
+    if (h2Count > 0) {
+      final inv2 = 1.0 / h2Count;
+      for (var i = 0; i < 9; i++) {
+        out[9 + i] = h2Sum[i] * inv2;
+      }
+    }
+    return out;
+  }
+
+  /// Mengecek apakah jarak L2 minimum signature 18D terhadap prototipe kelas [label]
+  /// masih berada di dalam ambang wajar (`l2Th`).
+  bool isSequenceInBounds(String label, List<List<double>> sequence) {
+    final entry = _entries[label];
+    if (entry == null || entry.protos.isEmpty) return true;
+    final sig = computeSequenceSignature18(sequence);
+    if (sig.length != featureDim) return true;
+
+    var minDistSq = double.infinity;
+    for (final proto in entry.protos) {
+      if (proto.length != featureDim) continue;
+      var distSq = 0.0;
+      for (var i = 0; i < featureDim; i++) {
+        final d = sig[i] - proto[i];
+        distSq += d * d;
+      }
+      if (distSq < minDistSq) {
+        minDistSq = distSq;
+      }
+    }
+    if (!minDistSq.isFinite) return true;
+    return sqrt(minDistSq) <= entry.l2Th;
+  }
+}
 
 class _ConvBlock {
   final int inChannels;
@@ -59,6 +196,7 @@ class KataClassifier {
   List<_DenseLayer> _denseLayers = [];
   int _sequenceLength = 30;
   int _numFeatures = 138;
+  KataOodBounds? _oodBounds;
   Future<void>? _initFuture;
 
   bool get isReady =>
@@ -67,17 +205,21 @@ class KataClassifier {
   int get sequenceLength => _sequenceLength;
   int get numFeatures => _numFeatures;
   List<String> get labels => List.unmodifiable(_labels);
+  KataOodBounds? get oodBounds => _oodBounds;
+  bool get hasOodBounds => _oodBounds != null;
 
   Future<void> init({
     String modelAssetPath = 'assets/model/talky_kata_1dcnn.tflite',
     String labelsAssetPath = 'assets/model/labels_kata.txt',
     String weightsAssetPath = 'assets/model/kata_weights.json',
+    String boundsAssetPath = 'assets/model/kata_bounds.json',
   }) {
     if (isReady) return Future.value();
     _initFuture ??= _loadModel(
       modelAssetPath: modelAssetPath,
       labelsAssetPath: labelsAssetPath,
       weightsAssetPath: weightsAssetPath,
+      boundsAssetPath: boundsAssetPath,
     ).catchError((Object e) {
       _initFuture = null;
       throw e;
@@ -85,10 +227,21 @@ class KataClassifier {
     return _initFuture!;
   }
 
+  Future<void> _loadOodBounds(String boundsAssetPath) async {
+    try {
+      final rawBounds = await rootBundle.loadString(boundsAssetPath);
+      final map = jsonDecode(rawBounds) as Map<String, dynamic>;
+      _oodBounds = KataOodBounds.fromJsonMap(map);
+    } catch (_) {
+      _oodBounds = null;
+    }
+  }
+
   Future<void> _loadModel({
     required String modelAssetPath,
     required String labelsAssetPath,
     required String weightsAssetPath,
+    required String boundsAssetPath,
   }) async {
     if (!kIsWeb && TfliteModelRunner.isSupportedOnDevice) {
       final labelsRaw = await rootBundle.loadString(labelsAssetPath);
@@ -102,6 +255,7 @@ class KataClassifier {
         _sequenceLength = _tflite.inputShape[1];
         _numFeatures = _tflite.inputShape[2];
       }
+      await _loadOodBounds(boundsAssetPath);
       return;
     }
 
@@ -182,6 +336,8 @@ class KataClassifier {
         relu: dl['relu'] as bool,
       );
     }).toList();
+
+    await _loadOodBounds(boundsAssetPath);
   }
 
   static double _computeNormalizedEntropy(List<double> probs) {
@@ -201,7 +357,10 @@ class KataClassifier {
   }
 
   /// Menjalankan inferensi pada sekuens [sequenceLength] x [numFeatures].
-  PredictionResult? predict(List<List<double>> sequence) {
+  PredictionResult? predict(
+    List<List<double>> sequence, {
+    bool oodGate = true,
+  }) {
     if (!isReady || sequence.length != _sequenceLength) return null;
 
     if (_tflite.isReady) {
@@ -213,11 +372,18 @@ class KataClassifier {
       final idx = List<int>.generate(probs.length, (i) => i)
         ..sort((a, b) => probs[b].compareTo(probs[a]));
       final best = idx.first;
+      final bestLabel = _labels[best];
+      final rejectReason = (oodGate &&
+              _oodBounds != null &&
+              !_oodBounds!.isSequenceInBounds(bestLabel, sequence))
+          ? 'Gerakan luar batas ($bestLabel)'
+          : null;
       return PredictionResult(
-        letter: _labels[best],
+        letter: bestLabel,
         confidence: probs[best],
         classIndex: best,
         top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
+        rejectReason: rejectReason,
         normalizedEntropy: _computeNormalizedEntropy(probs),
       );
     }
@@ -350,12 +516,19 @@ class KataClassifier {
     final idx = List<int>.generate(probs.length, (i) => i)
       ..sort((a, b) => probs[b].compareTo(probs[a]));
     final best = idx.first;
+    final bestLabel = _labels[best];
+    final rejectReason = (oodGate &&
+            _oodBounds != null &&
+            !_oodBounds!.isSequenceInBounds(bestLabel, sequence))
+        ? 'Gerakan luar batas ($bestLabel)'
+        : null;
 
     return PredictionResult(
-      letter: _labels[best],
+      letter: bestLabel,
       confidence: probs[best],
       classIndex: best,
       top3: idx.take(3).map((i) => MapEntry(_labels[i], probs[i])).toList(),
+      rejectReason: rejectReason,
       normalizedEntropy: _computeNormalizedEntropy(probs),
     );
   }

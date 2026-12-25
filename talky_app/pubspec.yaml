@@ -70,6 +70,7 @@ flutter:
     - assets/model/model_weights.json
     - assets/model/abjad_bounds.json
     - assets/model/kata_weights.json
+    - assets/model/kata_bounds.json
     - assets/panduan/
     - assets/panduan/kata/
 
