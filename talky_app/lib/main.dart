@@ -33,7 +33,7 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   int _index = 1;
-  static const _judul = ['Panduan BISINDO', 'Terjemah', 'Riwayat'];
+  static const _judul = ['Panduan BISINDO', 'Talky', 'Riwayat'];
 
   @override
   Widget build(BuildContext context) {
@@ -128,7 +128,7 @@ class _ModernNavBar extends StatelessWidget {
                 right: 0,
                 child: Center(
                   child: _CenterCameraButton(
-                    tooltip: 'Terjemah',
+                    tooltip: 'Talky',
                     selected: currentIndex == 1,
                     onTap: () => onSelect(1),
                   ),

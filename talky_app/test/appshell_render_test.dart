@@ -128,10 +128,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Riwayat'), findsOneWidget);
 
-    // Kembali ke tengah: Terjemah
+    // Kembali ke tengah: Talky
     await tester.tap(find.byIcon(Icons.photo_camera_outlined));
     await tester.pumpAndSettle();
-    expect(find.text('Terjemah'), findsOneWidget);
+    expect(find.text('Talky'), findsOneWidget);
   });
 
   testWidgets(
