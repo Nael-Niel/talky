@@ -42,7 +42,7 @@ class _TranslateScreenState extends State<TranslateScreen>
   static const bool tampilkanSensorLux = true;
   // Samakan dengan data latih: true jika 01_collect_data.py & 01_collect_kata.py memakai cv2.flip.
   static const bool cerminUntukModel = true;
-  static const Duration _jedaDeteksi = Duration(milliseconds: 8);
+  static const Duration _jedaDeteksi = Duration(milliseconds: 16);
   static const HybridRouterConfig _hybridConfig = HybridRouterConfig(
     poseGerakAwal: {'I'},
     graceHilangMs: 350,
