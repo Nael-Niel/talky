@@ -42,6 +42,31 @@ let poseFrameCounter = 0;
 let activeFacing = "user";
 let desiredNumHands = 1;
 let currentNumHands = 1;
+const lumaCanvas = document.createElement("canvas");
+lumaCanvas.width = 32;
+lumaCanvas.height = 24;
+const lumaCtx = lumaCanvas.getContext("2d", { willReadFrequently: true });
+let lastLuma = null;
+let lastLumaSampleMs = 0;
+
+function sampleLumaIfNeeded() {
+  if (!lumaCtx || !stream || video.readyState < 2 || video.videoWidth <= 0) {
+    return;
+  }
+  const now = performance.now();
+  if (now - lastLumaSampleMs < 400) return;
+  lastLumaSampleMs = now;
+  try {
+    lumaCtx.drawImage(video, 0, 0, 32, 24);
+    const data = lumaCtx.getImageData(0, 0, 32, 24).data;
+    let sum = 0;
+    const count = 32 * 24;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    lastLuma = sum / count;
+  } catch (_) {}
+}
 
 function buildVideoConstraints({ facing, deviceId, exactFacing = false }) {
   const base = {
@@ -95,6 +120,8 @@ async function stopStreamCleanly() {
   lastVideoTime = -1;
   hasLastResult = false;
   hasLastMultiResult = false;
+  lastLuma = null;
+  lastLumaSampleMs = 0;
   if (hadStream) {
     // Beri jeda singkat agar driver kamera / Chrome Android melepas lock stream lama
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -388,10 +415,18 @@ window.talkyHand = {
     hasLastPoseMeta = false;
     poseFrameCounter = 0;
     lastPoseMeta.fill(0);
+    lastLuma = null;
+    lastLumaSampleMs = 0;
+  },
+
+  luma() {
+    sampleLumaIfNeeded();
+    return lastLuma;
   },
 
   detect() {
     if (!canRunDetect()) return null;
+    sampleLumaIfNeeded();
     if (video.currentTime === lastVideoTime) {
       return hasLastResult ? outBuf : null;
     }
@@ -420,6 +455,7 @@ window.talkyHand = {
 
   detectMulti() {
     if (!canRunDetect()) return null;
+    sampleLumaIfNeeded();
     if (video.currentTime === lastVideoTime) {
       if (!hasLastMultiResult) return null;
       multiBuf[129] = 0.0;

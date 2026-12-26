@@ -2618,6 +2618,155 @@ void main() {
       expect(router.composer.text, isEmpty);
     });
 
+    test('Entry warmup, spike guard, min duration, exit prior vote, dan adaptasi cahaya redup pada Mode Kata', () {
+      List<Landmark3D> makeHandAt(double cx, double cy) {
+        return List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 4) * 0.01, y: cy - (i ~/ 4) * 0.01, z: 0.0),
+        );
+      }
+
+      HybridHandInput inp(double x, double y) {
+        final lm = makeHandAt(x, y);
+        return HybridHandInput(
+          rawLandmarks: lm,
+          modelLandmarks: lm,
+          modelHandedness: 'Right',
+        );
+      }
+
+      HybridTranslationRouter makeStrictRouter({
+        int entryFrames = 4,
+        int entryMs = 200,
+        double maxStep = 0.16,
+        int maxSpikes = 2,
+        int minDurMs = 550,
+        bool exitRequireVote = true,
+        double minWindowMotion = 0.15,
+      }) {
+        return HybridTranslationRouter(
+          config: HybridRouterConfig(
+            kataMinFrames: 8,
+            kataJendelaSuara: 3,
+            kataMinSuara: 2,
+            kataEntryWarmupFrames: entryFrames,
+            kataEntryWarmupMs: entryMs,
+            kataMaxSingleStep: maxStep,
+            kataMaxSpikeFrames: maxSpikes,
+            kataMinDurationMs: minDurMs,
+            kataExitRequirePriorVote: exitRequireVote,
+            kataDirectMinWindowRawMotion: minWindowMotion,
+            kataDirectMinMovingFrames: 4,
+            kataDirectConf: 0.80,
+            kataDirectMinMargin: 0.25,
+            kataMaxEntropy: 0.50,
+          ),
+          initialMode: DetectionMode.kata,
+          predictStaticMulti: (_, {required handCount}) => null,
+          predictKata: (_) => PredictionResult(
+            letter: 'HALO',
+            confidence: 0.95,
+            classIndex: 0,
+            top3: const [MapEntry('HALO', 0.95), MapEntry('SAYA', 0.02)],
+            normalizedEntropy: 0.08,
+          ),
+          processDynamicJz: ({
+            required rawLandmarks,
+            modelLandmarks,
+            required frameWidth,
+            required frameHeight,
+            nowSec,
+          }) =>
+              null,
+        );
+      }
+
+      // 1. Entry warmup mengabaikan frame awal saat tangan baru masuk bingkai
+      final rWarm = makeStrictRouter();
+      for (int i = 0; i < 4; i++) {
+        final s = rWarm.processFrame(
+          hands: [inp(0.30 + i * 0.03, 0.50)],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 1000 + i * 40,
+        );
+        expect(s.liveStatus.phase, equals(HybridPhase.warmup));
+        expect(s.commit, isNull);
+      }
+
+      // 2. Sudden-jerk / spike guard menolak gerakan menyentak tiba-tiba
+      final rSpike = makeStrictRouter(entryFrames: 0, entryMs: 0, minDurMs: 0);
+      rSpike.processFrame(
+        hands: [inp(0.20, 0.50)],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1000,
+      );
+      rSpike.processFrame(
+        hands: [inp(0.50, 0.50)],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1040,
+      );
+      final spikeStep = rSpike.processFrame(
+        hands: [inp(0.20, 0.50)],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 1080,
+      );
+      expect(spikeStep.commit, isNull);
+      expect(spikeStep.liveStatus.hint, contains('terlalu cepat'));
+
+      // 3. Minimum duration guard menolak gerakan kilat < 550 ms
+      final rDur = makeStrictRouter(entryFrames: 0, entryMs: 0, maxSpikes: 99, minDurMs: 550);
+      for (int i = 0; i < 12; i++) {
+        final s = rDur.processFrame(
+          hands: [inp(0.30 + i * 0.025, 0.50)],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 2000 + i * 30, // total 330 ms < 550 ms
+        );
+        expect(s.commit, isNull);
+      }
+
+      // 4. Exit-flush tanpa suara awal ditolak (tidak lagi 1-shot liar)
+      final exitBlocked = rDur.processFrame(
+        hands: const [],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: 2450,
+      );
+      expect(exitBlocked.commit, isNull);
+      expect(rDur.composer.text, isEmpty);
+
+      // 5. Low-light adaptif menolak jitter halus yang nyaris lolos di cahaya normal
+      final rLow = makeStrictRouter(
+        entryFrames: 0,
+        entryMs: 0,
+        minDurMs: 0,
+        exitRequireVote: false,
+        minWindowMotion: 0.14,
+      );
+      // 11 frame * 0.015 = 0.165 (lolos ambang 0.14, tapi di low-light ambang naik ke 0.175)
+      for (int i = 0; i < 12; i++) {
+        final s = rLow.processFrame(
+          hands: [inp(0.30 + i * 0.015, 0.50)],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: 3000 + i * 50,
+          isLowLight: true,
+        );
+        expect(s.commit, isNull);
+      }
+    });
+
     test('poseMeta5FromRawLandmarks menghitung meta bahu/hidung untuk 0 dan 270 derajat', () {
       // Input tidak lengkap atau lebar bahu 0 -> null
       expect(SibiNormalizer.poseMeta5FromRawLandmarks(const [0.5, 0.2], 0), isNull);
@@ -2655,6 +2804,106 @@ void main() {
       expect(meta270[2], closeTo(math.sqrt(0.4 * 0.4 + 0.04 * 0.04), 1e-6)); // sh_w
       expect(meta270[3], closeTo(0.8, 1e-6)); // nose_y = 1 - 0.2
       expect(meta270[4], closeTo(-0.04, 1e-6)); // sh_tilt = p12.y - p11.y = 0.48 - 0.52
+    });
+
+    test('TERIMA_KASIH sekali gerak cepat terkunci di window (11f/2 vote) maupun lewat exit-flush (9f)', () {
+      HybridHandInput makeHand(double cx, double cy) {
+        final lm = List.generate(
+          21,
+          (i) => Landmark3D(x: cx + (i % 4) * 0.01, y: cy - (i ~/ 4) * 0.01, z: 0.0),
+        );
+        return HybridHandInput(
+          rawLandmarks: lm,
+          modelLandmarks: lm,
+          modelHandedness: 'Right',
+        );
+      }
+
+      HybridTranslationRouter makeFastRouter() => HybridTranslationRouter(
+            config: const HybridRouterConfig(
+              enableSigningZoneRoi: true,
+              kataEntryWarmupMs: 120,
+              kataEntryWarmupFrames: 2,
+              kataMinDurationMs: 360,
+              kataExitRequirePriorVote: false,
+              kataExitMinFrames: 9,
+              kataMinFrames: 11,
+              kataJendelaSuara: 2,
+              kataMinSuara: 2,
+              kataDirectMinWindowRawMotion: 0.13,
+              kataDirectMinMovingFrames: 4,
+              kataDirectConf: 0.84,
+              kataDirectMinMargin: 0.30,
+              kataDirectExitConf: 0.88,
+              kataDirectExitMinMargin: 0.35,
+              kataMaxEntropy: 0.42,
+            ),
+            initialMode: DetectionMode.kata,
+            predictStaticMulti: (_, {required handCount}) => null,
+            predictKata: (_) => PredictionResult(
+              letter: 'TERIMA_KASIH',
+              confidence: 0.96,
+              classIndex: 0,
+              top3: const [
+                MapEntry('TERIMA_KASIH', 0.96),
+                MapEntry('SELAMAT', 0.02),
+              ],
+              normalizedEntropy: 0.08,
+            ),
+            processDynamicJz: ({
+              required rawLandmarks,
+              modelLandmarks,
+              required frameWidth,
+              required frameHeight,
+              nowSec,
+            }) =>
+                null,
+          );
+
+      // 1. Exit-flush pada gerakan cepat 10 frame setelah 2 frame warmup (total 12 frame)
+      final rExit = makeFastRouter();
+      var t = 1000;
+      for (int i = 0; i < 12; i++) {
+        final s = rExit.processFrame(
+          hands: [makeHand(0.30 + i * 0.022, 0.50)],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: t,
+        );
+        expect(s.commit, isNull);
+        t += 40;
+      }
+      final exitStep = rExit.processFrame(
+        hands: const [],
+        isNewFrame: true,
+        frameWidth: 480,
+        frameHeight: 360,
+        nowMs: t + 40,
+      );
+      expect(exitStep.commit?.kind, equals(CommitKind.kata));
+      expect(exitStep.commit?.token, equals('TERIMA_KASIH'));
+
+      // 2. Commit langsung di dalam window (2 warmup + 12 aktif)
+      final rWin = makeFastRouter();
+      t = 2000;
+      HybridCommit? committed;
+      for (int i = 0; i < 15; i++) {
+        final s = rWin.processFrame(
+          hands: [makeHand(0.30 + i * 0.022, 0.50)],
+          isNewFrame: true,
+          frameWidth: 480,
+          frameHeight: 360,
+          nowMs: t,
+        );
+        if (s.commit != null) {
+          committed = s.commit;
+          break;
+        }
+        t += 40;
+      }
+      expect(committed?.kind, equals(CommitKind.kata));
+      expect(committed?.token, equals('TERIMA_KASIH'));
     });
   });
 }

@@ -17,6 +17,7 @@ extension type _TalkyHand._(JSObject _) implements JSObject {
   external JSFloat32Array? detect();
   external JSFloat32Array? detectMulti();
   external JSString size();
+  external JSNumber? luma();
   external JSObject get video;
   external JSObject createViewElement();
   external void ensurePlaying();
@@ -102,6 +103,9 @@ class _WebHandSource implements HandSource {
     }
     return _ukuran;
   }
+
+  @override
+  double? get frameLuma => _talkyHand?.luma()?.toDartDouble;
 
   @override
   Widget buildPreview() => HtmlElementView(

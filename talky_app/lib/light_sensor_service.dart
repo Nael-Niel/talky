@@ -29,6 +29,30 @@ String formatLuxLabel(double lux) {
   return '$valueText lux • ${category.label}';
 }
 
+LuxCategory classifyLuma(double luma) {
+  final safe = (!luma.isFinite || luma < 0)
+      ? 0.0
+      : (luma > 255.0 ? 255.0 : luma);
+  if (safe < 55) return LuxCategory.redup;
+  if (safe < 85) return LuxCategory.agakRedup;
+  if (safe <= 215) return LuxCategory.normal;
+  return LuxCategory.terang;
+}
+
+String formatLumaLabel(double luma) {
+  final safe = (!luma.isFinite || luma < 0)
+      ? 0.0
+      : (luma > 255.0 ? 255.0 : luma);
+  final category = classifyLuma(safe);
+  return 'Luma ${safe.round()} • ${category.label}';
+}
+
+bool isLowLightReading({double? lux, double? luma}) {
+  if (lux != null && lux.isFinite && lux < 50.0) return true;
+  if (luma != null && luma.isFinite && luma < 55.0) return true;
+  return false;
+}
+
 class LightSensorReading {
   const LightSensorReading({
     this.lux,

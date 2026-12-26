@@ -9,6 +9,8 @@ class _FakeHandSource extends HandSource {
   int startCalls = 0;
   int stopCalls = 0;
   int detectMultiCalls = 0;
+  double? fakeLuma;
+  List<double>? fakeMulti;
 
   @override
   Future<void> preload() async {}
@@ -33,6 +35,9 @@ class _FakeHandSource extends HandSource {
   Size get videoSize => const Size(480, 360);
 
   @override
+  double? get frameLuma => fakeLuma;
+
+  @override
   Widget buildPreview() => const SizedBox.shrink();
 
   @override
@@ -41,7 +46,7 @@ class _FakeHandSource extends HandSource {
   @override
   List<double>? detectMulti() {
     detectMultiCalls++;
-    return null;
+    return fakeMulti;
   }
 }
 
@@ -213,5 +218,57 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(fake.stopCalls, greaterThanOrEqualTo(1));
     expect(find.text('Mulai kamera'), findsOneWidget);
+  });
+
+  testWidgets(
+      'TranslateScreen starts in Siaga mode, toggles Mulai/Jeda Terjemah, and shows low-light warning',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final fake = _FakeHandSource()..fakeLuma = 30.0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TranslateScreen(
+            isTabActive: true,
+            handSourceOverride: fake,
+            skipModelInitForTest: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('Mulai kamera'));
+    await tester.pump(const Duration(milliseconds: 60));
+
+    // Mulai dalam status Siaga (belum menerjemahkan)
+    expect(find.text('Mulai Terjemah'), findsOneWidget);
+    expect(find.text('Jeda Terjemah'), findsNothing);
+    // Banner peringatan cahaya redup aktif karena luma = 30.0 (< 55)
+    expect(find.text('Cahaya redup — tambah pencahayaan dari depan'), findsOneWidget);
+    expect(find.text('Luma 30 • Redup'), findsOneWidget);
+
+    // Toggle ke mode Terjemah Aktif
+    await tester.tap(find.text('Mulai Terjemah'));
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.text('Jeda Terjemah'), findsOneWidget);
+
+    // Saat cahaya menjadi normal, banner peringatan hilang
+    fake.fakeLuma = 135.0;
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.text('Cahaya redup — tambah pencahayaan dari depan'), findsNothing);
+    expect(find.text('Luma 135 • Normal'), findsOneWidget);
+
+    // Toggle kembali ke Siaga
+    await tester.tap(find.text('Jeda Terjemah'));
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.text('Mulai Terjemah'), findsOneWidget);
+
+    // Matikan kamera agar timer loop 16ms berhenti sebelum test selesai
+    await tester.tap(find.byIcon(Icons.videocam_off_outlined));
+    await tester.pump(const Duration(milliseconds: 60));
   });
 }

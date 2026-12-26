@@ -176,6 +176,13 @@ class HybridRouterConfig {
   final int kataRepeatGuardMs;
   final double kataMaxEntropy;
   final Set<String> negativeKataLabels;
+  final int kataEntryWarmupMs;
+  final int kataEntryWarmupFrames;
+  final double kataMaxSingleStep;
+  final int kataMaxSpikeFrames;
+  final int kataMinDurationMs;
+  final bool kataExitRequirePriorVote;
+  final int kataExitMinFrames;
 
   // Abjad static stabilization
   final double abjadAmbangYakin;
@@ -247,6 +254,13 @@ class HybridRouterConfig {
       'NETRAL',
       'NO_SIGN',
     },
+    this.kataEntryWarmupMs = 0,
+    this.kataEntryWarmupFrames = 0,
+    this.kataMaxSingleStep = 1.0,
+    this.kataMaxSpikeFrames = 99,
+    this.kataMinDurationMs = 0,
+    this.kataExitRequirePriorVote = false,
+    this.kataExitMinFrames = 12,
     this.abjadAmbangYakin = 0.78,
     this.abjadAmbangTampil = 0.72,
     this.abjadJendela = 4,
@@ -495,6 +509,10 @@ class HybridTranslationRouter {
   int _kataCooldownUntilMs = 0;
   String? _lastCommittedKata;
   int _lastCommittedKataMs = 0;
+  int _kataEntryFrames = 0;
+  int? _kataWindowStartMs;
+  int _kataSpikeCount = 0;
+  bool _isLowLight = false;
 
   // Mode state
   DetectionMode _mode;
@@ -613,7 +631,10 @@ class HybridTranslationRouter {
     _kataMotionBuffer.clear();
     _kataHandCountBuffer.clear();
     _kataVotes.clear();
+    _kataWindowStartMs = null;
+    _kataSpikeCount = 0;
     if (clearCooldown) {
+      _kataEntryFrames = 0;
       _kataCooldownUntilMs = 0;
       _lastCommittedKata = null;
       _lastCommittedKataMs = 0;
@@ -664,8 +685,10 @@ class HybridTranslationRouter {
     required double frameHeight,
     required int nowMs,
     List<double>? poseMeta5,
+    bool isLowLight = false,
   }) {
     _currentPoseMeta5 = poseMeta5;
+    _isLowLight = isLowLight;
     final activeHands = config.enableSigningZoneRoi
         ? hands.where(_isHandInSigningZone).toList(growable: false)
         : hands;
@@ -775,7 +798,7 @@ class HybridTranslationRouter {
     if (isFirstAbsentFrame &&
         _mode == DetectionMode.kata &&
         nowMs >= _kataCooldownUntilMs &&
-        _kataBuffer.length >= 12) {
+        _kataBuffer.length >= config.kataExitMinFrames) {
       final exitCommit = _tryCommitKataOnHandExit(nowMs: nowMs);
       if (exitCommit != null) return exitCommit;
     }
@@ -1198,6 +1221,57 @@ class HybridTranslationRouter {
       return HybridStepResult(liveStatus: _lastStatus);
     }
 
+    // 2b. Optional entry settle guard: ignore initial frames as hand enters frame.
+    if (config.kataEntryWarmupFrames > 0 || config.kataEntryWarmupMs > 0) {
+      _kataEntryFrames++;
+      final elapsedEntry = nowMs - (_handEntryMs ?? nowMs);
+      if (_kataEntryFrames <= config.kataEntryWarmupFrames ||
+          elapsedEntry < config.kataEntryWarmupMs) {
+        _lastStatus = LiveStatusData(
+          phase: HybridPhase.warmup,
+          hint: 'Siapkan gerakan...',
+          progress: 0,
+          hasHand: true,
+          handCount: handCount,
+          isMoving: !isHandSteady,
+        );
+        return HybridStepResult(liveStatus: _lastStatus);
+      }
+    }
+
+    // 2c. Sudden-jerk / ballistic velocity spike guard.
+    if (rawStep > config.kataMaxSingleStep) {
+      _kataSpikeCount++;
+    } else if (_kataSpikeCount > 0) {
+      _kataSpikeCount--;
+    }
+    if (_kataSpikeCount >= config.kataMaxSpikeFrames) {
+      _kataBuffer.clear();
+      _kataMotionBuffer.clear();
+      _kataHandCountBuffer.clear();
+      _kataVotes.clear();
+      _kataWindowStartMs = null;
+      _kataSpikeCount = 0;
+      _lastStatus = LiveStatusData(
+        phase: HybridPhase.bufferingKata,
+        hint: 'Gerakan terlalu cepat • ulangi perlahan',
+        progress: 0,
+        bufferCount: 0,
+        bufferTarget: config.kataMinFrames,
+        hasHand: true,
+        handCount: handCount,
+        isMoving: true,
+      );
+      return HybridStepResult(liveStatus: _lastStatus);
+    }
+
+    final effIdleStep = _isLowLight
+        ? config.kataIdlePreRollStepMax * 1.45
+        : config.kataIdlePreRollStepMax;
+    final effMinWindowMotion = _isLowLight
+        ? config.kataDirectMinWindowRawMotion * 1.25
+        : config.kataDirectMinWindowRawMotion;
+
     final rawFrameWithMeta = _normalizeTwoHandsWithMeta(modelHands);
     if (rawFrameWithMeta == null) {
       _lastStatus = LiveStatusData(
@@ -1223,10 +1297,11 @@ class HybridTranslationRouter {
     //    keep at most 1 pre-roll frame so the upcoming gesture fills cleanly from frame 1,
     //    without wiping a gesture that already started moving (e.g. brief turnaround in HALO).
     final isIdlePreRoll = _kataBuffer.length <= 3 &&
-        rawStep <= config.kataIdlePreRollStepMax &&
+        rawStep <= effIdleStep &&
         (_kataActiveMotionCount() == 0 ||
             (_kataActiveMotionCount() == 1 && _steadyFrames >= 2));
     if (isIdlePreRoll) {
+      _kataWindowStartMs = null;
       if (_kataBuffer.isEmpty) {
         _kataBuffer.add(frameWithMeta);
         _kataMotionBuffer.add(rawStep);
@@ -1262,6 +1337,9 @@ class HybridTranslationRouter {
     _kataBuffer.add(frameWithMeta);
     _kataMotionBuffer.add(rawStep);
     _kataHandCountBuffer.add(handCount);
+    if (_kataBuffer.length <= 2 || _kataWindowStartMs == null) {
+      _kataWindowStartMs ??= nowMs;
+    }
 
     final bufLen = _kataBuffer.length;
     if (bufLen < config.kataMinFrames) {
@@ -1278,15 +1356,15 @@ class HybridTranslationRouter {
     }
 
     // 4. Anti-stationary window guard: require sustained multi-frame motion
-    //    (>= kataDirectMinMovingFrames and total energy >= kataDirectMinWindowRawMotion)
+    //    (>= kataDirectMinMovingFrames and total energy >= effMinWindowMotion)
     //    so resting hands or tiny non-sign fidgets never fire phantom/duplicate words.
     var sumRawMotion = 0.0;
     var movingFrames = 0;
     for (final m in _kataMotionBuffer) {
       sumRawMotion += m;
-      if (m > config.kataIdlePreRollStepMax) movingFrames++;
+      if (m > effIdleStep) movingFrames++;
     }
-    if (sumRawMotion < config.kataDirectMinWindowRawMotion ||
+    if (sumRawMotion < effMinWindowMotion ||
         movingFrames < config.kataDirectMinMovingFrames) {
       final normStep = computeKataWindowNormStep(
         _kataBuffer.map((f) => f.norm126).toList(growable: false),
@@ -1294,6 +1372,7 @@ class HybridTranslationRouter {
       if (normStep < config.kataMinNormStep ||
           movingFrames < config.kataDirectMinMovingFrames) {
         _kataVotes.clear();
+        _kataWindowStartMs = null;
         while (_kataBuffer.length > 1) {
           _kataBuffer.removeAt(0);
           _kataMotionBuffer.removeAt(0);
@@ -1310,6 +1389,23 @@ class HybridTranslationRouter {
         );
         return HybridStepResult(liveStatus: _lastStatus);
       }
+    }
+
+    // 4b. Minimum gesture duration guard to block quick flicks/scratches.
+    if (config.kataMinDurationMs > 0 &&
+        _kataWindowStartMs != null &&
+        (nowMs - _kataWindowStartMs!) < config.kataMinDurationMs) {
+      _lastStatus = LiveStatusData(
+        phase: HybridPhase.bufferingKata,
+        bufferCount: bufLen,
+        bufferTarget: config.kataSequenceLen,
+        progress: ((nowMs - _kataWindowStartMs!) / config.kataMinDurationMs)
+            .clamp(0.0, 0.85),
+        hasHand: true,
+        handCount: handCount,
+        isMoving: true,
+      );
+      return HybridStepResult(liveStatus: _lastStatus);
     }
 
     final resampled = resampleKataSequence(
@@ -1401,13 +1497,27 @@ class HybridTranslationRouter {
   /// Evaluates a strict 1-shot commit when a crisp 12+ frame Kata gesture finishes
   /// and the user immediately lowers their hand out of frame (e.g. a quick HALO wave).
   HybridStepResult? _tryCommitKataOnHandExit({required int nowMs}) {
+    if (config.kataExitRequirePriorVote && _kataVotes.isEmpty) {
+      return null;
+    }
+    if (config.kataMinDurationMs > 0 &&
+        _kataWindowStartMs != null &&
+        (nowMs - _kataWindowStartMs!) < config.kataMinDurationMs) {
+      return null;
+    }
+    final effIdleStep = _isLowLight
+        ? config.kataIdlePreRollStepMax * 1.45
+        : config.kataIdlePreRollStepMax;
+    final effMinWindowMotion = _isLowLight
+        ? config.kataDirectMinWindowRawMotion * 1.25
+        : config.kataDirectMinWindowRawMotion;
     var sumRawMotion = 0.0;
     var movingFrames = 0;
     for (final m in _kataMotionBuffer) {
       sumRawMotion += m;
-      if (m > config.kataIdlePreRollStepMax) movingFrames++;
+      if (m > effIdleStep) movingFrames++;
     }
-    if (sumRawMotion < config.kataDirectMinWindowRawMotion ||
+    if (sumRawMotion < effMinWindowMotion ||
         movingFrames < config.kataDirectMinMovingFrames) {
       return null;
     }

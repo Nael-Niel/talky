@@ -51,9 +51,16 @@ class _TranslateScreenState extends State<TranslateScreen>
     roiMaxX: 0.95,
     roiMinY: 0.04,
     roiMaxY: 0.88,
-    kataMinFrames: 16,
-    kataJendelaSuara: 3,
-    kataMinSuara: 3,
+    kataEntryWarmupMs: 120,
+    kataEntryWarmupFrames: 2,
+    kataMaxSingleStep: 0.16,
+    kataMaxSpikeFrames: 2,
+    kataMinDurationMs: 360,
+    kataExitRequirePriorVote: false,
+    kataExitMinFrames: 9,
+    kataMinFrames: 11,
+    kataJendelaSuara: 2,
+    kataMinSuara: 2,
     kataCooldownMs: 1100,
     kataDirectMinWindowRawMotion: 0.13,
     kataDirectMinMovingFrames: 4,
@@ -113,6 +120,7 @@ class _TranslateScreenState extends State<TranslateScreen>
       ValueNotifier(LiveStatusData.idle);
   final ValueNotifier<LightSensorReading> _luxReading =
       ValueNotifier(LightSensorReading.empty);
+  final ValueNotifier<double?> _frameLuma = ValueNotifier<double?>(null);
   StreamSubscription<double>? _luxSub;
   int _lastLuxUpdateMs = 0;
 
@@ -120,6 +128,7 @@ class _TranslateScreenState extends State<TranslateScreen>
   bool _sedangProses = false;
 
   bool _aktif = false;
+  bool _terjemahAktif = false;
   bool _memulai = false;
   bool _sedangPreload = false;
   bool _sedangGantiKamera = false;
@@ -226,6 +235,7 @@ class _TranslateScreenState extends State<TranslateScreen>
     _kataClassifier.close();
     _liveData.dispose();
     _luxReading.dispose();
+    _frameLuma.dispose();
     _hasilScroll.dispose();
     tanganTerdeteksi.value = false;
     super.dispose();
@@ -286,7 +296,11 @@ class _TranslateScreenState extends State<TranslateScreen>
       _jzDetector.flipX = _depan;
       _resetPengenalan();
       _liveData.value = LiveStatusData.idle;
-      setState(() => _aktif = true);
+      _frameLuma.value = null;
+      setState(() {
+        _aktif = true;
+        _terjemahAktif = false;
+      });
       _sesiLoop++;
       _jadwalkanProses();
     } catch (e) {
@@ -306,10 +320,15 @@ class _TranslateScreenState extends State<TranslateScreen>
     _resetPengenalan();
     tanganTerdeteksi.value = false;
     _liveData.value = LiveStatusData.idle;
-    if (mounted && _aktif) {
-      setState(() => _aktif = false);
+    _frameLuma.value = null;
+    if (mounted && (_aktif || _terjemahAktif)) {
+      setState(() {
+        _aktif = false;
+        _terjemahAktif = false;
+      });
     } else {
       _aktif = false;
+      _terjemahAktif = false;
     }
     final pendingStop = _stopFuture;
     if (pendingStop != null) {
@@ -388,6 +407,13 @@ class _TranslateScreenState extends State<TranslateScreen>
     _router.resetAll();
   }
 
+  void _toggleTerjemah() {
+    if (!_aktif || _sedangGantiKamera) return;
+    _resetPengenalan();
+    _liveData.value = LiveStatusData.idle;
+    setState(() => _terjemahAktif = !_terjemahAktif);
+  }
+
   void _pilihModeUi(_ModeUi target) {
     if (_modeUi == target) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -425,12 +451,29 @@ class _TranslateScreenState extends State<TranslateScreen>
     _sedangProses = true;
     try {
       final mentah = _source.detectMulti();
+      final lumaNow = _source.frameLuma;
+      final prevLuma = _frameLuma.value;
+      if (lumaNow != prevLuma &&
+          (lumaNow == null || prevLuma == null || (lumaNow - prevLuma).abs() >= 1.0)) {
+        _frameLuma.value = lumaNow;
+      }
       final handCount =
           (mentah != null && mentah.length >= 129) ? mentah[0].round() : 0;
+      if (!_terjemahAktif) {
+        tanganTerdeteksi.value = handCount > 0;
+        if (_liveData.value != LiveStatusData.idle) {
+          _liveData.value = LiveStatusData.idle;
+        }
+        return;
+      }
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final videoSize = _source.videoSize;
       final vw = videoSize.width > 0 ? videoSize.width : 480.0;
       final vh = videoSize.height > 0 ? videoSize.height : 360.0;
+      final lowLight = isLowLightReading(
+        lux: _luxReading.value.lux,
+        luma: _frameLuma.value,
+      );
 
       if (mentah == null || handCount <= 0) {
         final step = _router.processFrame(
@@ -439,6 +482,7 @@ class _TranslateScreenState extends State<TranslateScreen>
           frameWidth: vw,
           frameHeight: vh,
           nowMs: nowMs,
+          isLowLight: lowLight,
         );
         _terapkanHasilRouter(step);
         return;
@@ -495,6 +539,7 @@ class _TranslateScreenState extends State<TranslateScreen>
         frameHeight: vh,
         nowMs: nowMs,
         poseMeta5: poseMeta5,
+        isLowLight: lowLight,
       );
       _terapkanHasilRouter(step);
     } finally {
@@ -543,24 +588,36 @@ class _TranslateScreenState extends State<TranslateScreen>
   @override
   Widget build(BuildContext context) {
     final kosong = _hasil.isEmpty;
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
-          child: _pilihanMode(),
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.space): () {
+          if (_aktif && !_sedangGantiKamera) {
+            _toggleTerjemah();
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+              child: _pilihanMode(),
+            ),
+            Expanded(
+              flex: 13,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+                child: _kartuKamera(),
+              ),
+            ),
+            Expanded(
+              flex: 8,
+              child: _panelHasil(kosong),
+            ),
+          ],
         ),
-        Expanded(
-          flex: 13,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-            child: _kartuKamera(),
-          ),
-        ),
-        Expanded(
-          flex: 8,
-          child: _panelHasil(kosong),
-        ),
-      ],
+      ),
     );
   }
 
@@ -607,11 +664,14 @@ class _TranslateScreenState extends State<TranslateScreen>
 
   String _teksPetunjukBawah() {
     if (!_aktif) return 'Posisikan tangan di dalam bingkai';
+    if (!_terjemahAktif) {
+      return 'Siaga • Tekan "Mulai Terjemah" (atau Spasi) saat siap berisyarat';
+    }
     switch (_modeUi) {
       case _ModeUi.huruf:
         return 'Mode Huruf • Tahan pose BISINDO (1–2 tangan) atau gerak J/R';
       case _ModeUi.kata:
-        return 'Mode Kata • Gerakkan tangan untuk menerjemahkan kata sapaan';
+        return 'Mode Kata • Gerakkan tangan perlahan untuk menerjemahkan';
       case _ModeUi.otomatis:
         return _subModeAktif == DetectionMode.kata
             ? 'Otomatis (Kata) • Tahan pose huruf sebentar untuk pindah ke Abjad'
@@ -683,24 +743,58 @@ class _TranslateScreenState extends State<TranslateScreen>
               ],
             ),
           ),
-          if (tampilkanSensorLux)
+          if (tampilkanSensorLux || _aktif)
             Positioned(
               top: 66,
               right: 12,
               child: ValueListenableBuilder<LightSensorReading>(
                 valueListenable: _luxReading,
-                builder: (context, reading, _) => _lencanaLux(reading),
+                builder: (context, luxData, _) =>
+                    ValueListenableBuilder<double?>(
+                  valueListenable: _frameLuma,
+                  builder: (context, luma, _) => _lencanaCahaya(luxData, luma),
+                ),
+              ),
+            ),
+          if (_aktif)
+            Positioned(
+              top: 100,
+              left: 12,
+              right: 12,
+              child: ValueListenableBuilder<LightSensorReading>(
+                valueListenable: _luxReading,
+                builder: (context, luxData, _) =>
+                    ValueListenableBuilder<double?>(
+                  valueListenable: _frameLuma,
+                  builder: (context, luma, _) {
+                    if (!isLowLightReading(lux: luxData.lux, luma: luma)) {
+                      return const SizedBox.shrink();
+                    }
+                    return _bannerCahayaRedup();
+                  },
+                ),
               ),
             ),
           if (!_aktif) _ajakMulai(),
+          if (_aktif)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 34,
+              child: Center(
+                child: _tombolKontrolTerjemah(),
+              ),
+            ),
           Positioned(
             left: 12,
             right: 12,
-            bottom: 12,
+            bottom: 10,
             child: Text(
               _teksPetunjukBawah(),
               textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.white, fontSize: 12),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: 11.5),
             ),
           ),
         ],
@@ -708,19 +802,70 @@ class _TranslateScreenState extends State<TranslateScreen>
     );
   }
 
-  Widget _lencanaLux(LightSensorReading reading) {
-    if (reading.lux == null && !reading.unavailable) {
-      return const SizedBox.shrink();
-    }
+  Widget _tombolKontrolTerjemah() {
+    return FilledButton.icon(
+      onPressed: _sedangGantiKamera ? null : _toggleTerjemah,
+      icon: Icon(
+        _terjemahAktif ? Icons.pause_rounded : Icons.play_arrow_rounded,
+        size: 18,
+      ),
+      label: Text(_terjemahAktif ? 'Jeda Terjemah' : 'Mulai Terjemah'),
+      style: FilledButton.styleFrom(
+        backgroundColor: _terjemahAktif
+            ? const Color(0xFFD84315)
+            : AppColors.teal,
+        foregroundColor: Colors.white,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        visualDensity: VisualDensity.compact,
+      ),
+    );
+  }
+
+  Widget _bannerCahayaRedup() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xCC5D3A00),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFFFD54F), width: 1),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.warning_amber_rounded, size: 15, color: Color(0xFFFFD54F)),
+          SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              'Cahaya redup — tambah pencahayaan dari depan',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _lencanaCahaya(LightSensorReading reading, double? luma) {
     final Color iconColor;
     final String teks;
     if (reading.lux != null) {
       final cat = classifyLux(reading.lux!);
       iconColor = cat.color;
       teks = formatLuxLabel(reading.lux!);
-    } else {
+    } else if (_aktif && luma != null) {
+      final cat = classifyLuma(luma);
+      iconColor = cat.color;
+      teks = formatLumaLabel(luma);
+    } else if (tampilkanSensorLux && reading.unavailable) {
       iconColor = Colors.white70;
       teks = 'Lux: N/A';
+    } else {
+      return const SizedBox.shrink();
     }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -825,7 +970,7 @@ class _TranslateScreenState extends State<TranslateScreen>
         data.phase == HybridPhase.cooldownKata;
     switch (data.phase) {
       case HybridPhase.warmup:
-        teks = 'Siapkan pose...';
+        teks = data.hint ?? 'Siapkan pose...';
       case HybridPhase.drawingJz:
         if (data.progress >= 1.0 && data.label != null) {
           teks =
@@ -836,7 +981,9 @@ class _TranslateScreenState extends State<TranslateScreen>
       case HybridPhase.cooldownKata:
         teks = 'Kata tercatat • Jeda / turunkan tangan...';
       case HybridPhase.bufferingKata:
-        if (!data.isMoving && data.progress == 0) {
+        if (data.hint != null) {
+          teks = data.hint!;
+        } else if (!data.isMoving && data.progress == 0) {
           teks = 'Siap • Gerakkan tangan untuk kata...';
         } else if (data.handCount == 1 && data.bufferCount < 6) {
           teks = 'Mendeteksi gerakan...';

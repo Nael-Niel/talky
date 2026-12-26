@@ -39,4 +39,31 @@ void main() {
       expect(formatLuxLabel(double.nan), '0.0 lux • Redup');
     });
   });
+
+  group('classifyLuma, formatLumaLabel & isLowLightReading', () {
+    test('classifies luma boundaries accurately', () {
+      expect(classifyLuma(-5), LuxCategory.redup);
+      expect(classifyLuma(54.9), LuxCategory.redup);
+      expect(classifyLuma(55), LuxCategory.agakRedup);
+      expect(classifyLuma(84.9), LuxCategory.agakRedup);
+      expect(classifyLuma(85), LuxCategory.normal);
+      expect(classifyLuma(215), LuxCategory.normal);
+      expect(classifyLuma(215.1), LuxCategory.terang);
+      expect(classifyLuma(300), LuxCategory.terang);
+    });
+
+    test('formats luma label cleanly', () {
+      expect(formatLumaLabel(40.2), 'Luma 40 • Redup');
+      expect(formatLumaLabel(128.6), 'Luma 129 • Normal');
+      expect(formatLumaLabel(double.nan), 'Luma 0 • Redup');
+    });
+
+    test('detects low light from either lux or luma', () {
+      expect(isLowLightReading(), isFalse);
+      expect(isLowLightReading(lux: 150, luma: 120), isFalse);
+      expect(isLowLightReading(lux: 49, luma: 120), isTrue);
+      expect(isLowLightReading(lux: 150, luma: 54), isTrue);
+      expect(isLowLightReading(lux: 50, luma: 55), isFalse);
+    });
+  });
 }

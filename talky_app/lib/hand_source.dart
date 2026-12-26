@@ -7,6 +7,7 @@ abstract class HandSource {
   Future<void> setNumHands(int numHands);
   Future<void> stop();
   Size get videoSize;
+  double? get frameLuma => null;
   Widget buildPreview();
   List<double>? detect();
   List<double>? detectMulti();

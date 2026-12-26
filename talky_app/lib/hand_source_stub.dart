@@ -27,6 +27,9 @@ class _StubHandSource implements HandSource {
   Size get videoSize => Size.zero;
 
   @override
+  double? get frameLuma => null;
+
+  @override
   Widget buildPreview() => const SizedBox.shrink();
 
   @override

@@ -28,9 +28,12 @@ class _MobileHandSource extends HandSource {
   List<double>? _lastPoseMeta5;
   final Float64List _multiBuf = Float64List(135);
   Size _videoSize = Size.zero;
+  double? _latestLuma;
+  int _lastLumaMs = 0;
 
   static const int _minIntervalMs = 45;
   static const double _minHandSpan = 0.045;
+  static const int _lumaIntervalMs = 400;
 
   @override
   Future<void> preload() async {
@@ -161,6 +164,21 @@ class _MobileHandSource extends HandSource {
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastLumaMs >= _lumaIntervalMs && image.planes.isNotEmpty) {
+      final yBytes = image.planes.first.bytes;
+      if (yBytes.isNotEmpty) {
+        var sum = 0;
+        var count = 0;
+        for (var i = 0; i < yBytes.length; i += 16) {
+          sum += yBytes[i];
+          count++;
+        }
+        if (count > 0) {
+          _latestLuma = sum / count;
+          _lastLumaMs = nowMs;
+        }
+      }
+    }
     if (nowMs - _lastDetectMs < _minIntervalMs) return;
 
     if (Platform.isAndroid) {
@@ -350,6 +368,8 @@ class _MobileHandSource extends HandSource {
     _latestHands = const [];
     _hasUnreadFrame = false;
     _videoSize = Size.zero;
+    _latestLuma = null;
+    _lastLumaMs = 0;
 
     final controller = _controller;
     _controller = null;
@@ -379,6 +399,9 @@ class _MobileHandSource extends HandSource {
 
   @override
   Size get videoSize => _videoSize;
+
+  @override
+  double? get frameLuma => _latestLuma;
 
   @override
   Widget buildPreview() {
